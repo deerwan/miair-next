@@ -129,6 +129,8 @@ class Config:
     default_volume: int = 38
     # 实验性功能：跟随设备当前音量
     follow_device_volume: bool = True
+    # Spotify 音量控制开关（关闭时固定软件音量为 100% 并应用硬件音量策略）
+    spotify_volume_control: bool = True
     # 通用默认封面 (DLNA 路线)：用户在 Web 配置的封面图片 URL（可选）。
     # 为空时回退到后端内置默认封面 (/default-cover)，保证开箱即用。
     default_cover_url: str = ""
