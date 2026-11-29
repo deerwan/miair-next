@@ -170,6 +170,28 @@
                     </n-text>
                   </div>
                 </n-form-item>
+                <n-form-item label="Soloist 代理">
+                  <div class="field-with-tip">
+                    <n-space align="center" :size="8" style="width: 100%">
+                      <n-input
+                        v-model:value="form.spotify_proxy"
+                        placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                        clearable
+                        style="flex: 1"
+                      />
+                      <n-button size="small" :loading="proxyTesting" @click="testProxy">测试</n-button>
+                    </n-space>
+                    <n-text v-if="proxyTestResult?.ok" type="success" class="field-tip">
+                      已连接 · 出口 IP {{ proxyTestResult.ip }} · {{ proxyTestResult.elapsed_ms }}ms（{{ proxyTestResult.via === 'proxy' ? '经代理' : '直连' }}）
+                    </n-text>
+                    <n-text v-else-if="proxyTestResult" type="error" class="field-tip">
+                      连接失败：{{ proxyTestResult.error }}
+                    </n-text>
+                    <n-text v-else depth="3" class="field-tip">
+                      用于 Soloist 下载与联网播放（支持 http/https/socks5），留空直连。
+                    </n-text>
+                  </div>
+                </n-form-item>
               </n-space>
             </n-form>
 
@@ -490,7 +512,7 @@ import {
   NDataTable, NEmpty, NTag, NRadioGroup, NRadioButton, useMessage, type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { fetchSettings, fetchStatus, saveSettings, restartProcess, checkUpdate, testNotify, type UpdateInfo } from '@/api/system'
+import { fetchSettings, fetchStatus, saveSettings, restartProcess, checkUpdate, testNotify, testSpotifyProxy, type SpotifyProxyTestResult, type UpdateInfo } from '@/api/system'
 import { fetchLoginLogs, type LoginLogItem } from '@/api/auth'
 import {
   fetchSpotifyStatus,
@@ -597,6 +619,7 @@ const form = reactive({
   spotify_device_name: '',
   spotify_did: '',
   spotify_api_key: '',
+  spotify_proxy: '',
 })
 
 // 目标音箱候选列表
@@ -727,6 +750,7 @@ async function load() {
     form.spotify_device_name = s.spotify_device_name || ''
     form.spotify_did = s.spotify_did || ''
     form.spotify_api_key = s.spotify_api_key || ''
+    form.spotify_proxy = s.spotify_proxy || ''
     speakerOptions.value = Object.values(s.speakers || {})
       .filter((sp) => sp.enabled !== false)
       .map((sp) => ({
@@ -854,7 +878,29 @@ async function doCheckUpdate() {
 const spotifyStatus = ref<SpotifyStatus | null>(null)
 const spotifyLoading = ref(false)
 const spotifyActionLoading = ref(false)
+// Soloist 代理连通性测试状态
+const proxyTesting = ref(false)
+const proxyTestResult = ref<SpotifyProxyTestResult | null>(null)
 let spotifyTimer: ReturnType<typeof setInterval> | undefined
+
+async function testProxy() {
+  proxyTesting.value = true
+  proxyTestResult.value = null
+  const proxy = form.spotify_proxy.trim()
+  try {
+    proxyTestResult.value = await testSpotifyProxy(proxy)
+  } catch (e: any) {
+    proxyTestResult.value = {
+      ok: false,
+      ip: null,
+      elapsed_ms: 0,
+      via: proxy ? 'proxy' : 'direct',
+      error: e.response?.data?.detail || e.message || '请求失败',
+    }
+  } finally {
+    proxyTesting.value = false
+  }
+}
 
 const spotifyTrackText = computed(() => {
   const t = spotifyStatus.value?.track

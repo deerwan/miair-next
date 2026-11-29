@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import http.client
+import json
 import logging
 import os
 import platform
@@ -15,10 +16,11 @@ import subprocess
 import tarfile
 import tempfile
 import time
+import urllib.request
 from dataclasses import asdict, dataclass
 from datetime import date, datetime, timedelta
 from typing import Callable
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 log = logging.getLogger("miair")
 
@@ -42,6 +44,195 @@ _ARCH_ALIASES = {
 
 _VERSION_RE = re.compile(r"soloist\s+(\S+)\s+build\s+(\d+)\s+\((\d{8})\)")
 _EXPIRES_RE = re.compile(r"client expires in (\d+) days")
+
+# Spotify 代理协议与本地直连白名单
+ALLOWED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+SOCKS_PROXY_SCHEMES = ("socks5", "socks5h")
+LOCAL_NO_PROXY = "127.0.0.1,localhost,::1"
+_warned_proxies: set[str] = set()
+
+
+class ProxyConfigError(ValueError):
+    """代理配置格式错误。"""
+
+
+def normalize_spotify_proxy(raw: str | None) -> str:
+    """校验并规范化代理地址。"""
+    value = (raw or "").strip()
+    if not value:
+        return ""
+    candidate = value if "://" in value else f"http://{value}"
+    if any(ch.isspace() for ch in candidate):
+        raise ProxyConfigError("代理地址不能包含空格等空白字符")
+    parts = urlsplit(candidate)
+    scheme = (parts.scheme or "").lower()
+    if scheme not in ALLOWED_PROXY_SCHEMES:
+        raise ProxyConfigError(
+            f"不支持的代理协议 {scheme or '(空)'}, 仅支持 http/https/socks5/socks5h"
+        )
+    host = parts.hostname
+    if not host:
+        raise ProxyConfigError("代理地址缺少主机名")
+    try:
+        port = parts.port
+    except ValueError as e:
+        raise ProxyConfigError(f"代理端口非法: {e}") from e
+    if port is not None and not 0 < port <= 65535:
+        raise ProxyConfigError(f"代理端口超出范围: {port}")
+    auth = ""
+    if parts.username is not None:
+        auth = parts.username
+        if parts.password is not None:
+            auth += f":{parts.password}"
+        auth += "@"
+    host_part = f"[{host}]" if ":" in host else host
+    netloc = f"{auth}{host_part}"
+    if port is not None:
+        netloc += f":{port}"
+    return f"{scheme}://{netloc}"
+
+
+def normalize_spotify_proxy_or_empty(raw: str | None) -> str:
+    """规范化代理地址；格式异常时记录警告并回退直连。"""
+    try:
+        return normalize_spotify_proxy(raw)
+    except ProxyConfigError as e:
+        value = (raw or "").strip()
+        if value not in _warned_proxies:
+            _warned_proxies.add(value)
+            log.warning(f"Spotify 代理配置无效, 将直连: {e}")
+        return ""
+
+
+def build_proxy_opener(proxy: str):
+    """根据代理协议构建 urllib.request.OpenerDirector。"""
+    normalized = normalize_spotify_proxy(proxy)
+    if not normalized:
+        raise ProxyConfigError("代理地址为空, 无需构造 opener")
+    parts = urlsplit(normalized)
+    if parts.scheme in SOCKS_PROXY_SCHEMES:
+        # 动态导入 SOCKS 代理支持
+        import socks
+        from sockshandler import SocksiPyHandler
+
+        return urllib.request.build_opener(
+            SocksiPyHandler(
+                socks.SOCKS5,
+                parts.hostname or "",
+                parts.port or 1080,
+                rdns=parts.scheme == "socks5h",
+                username=unquote(parts.username) if parts.username else None,
+                password=unquote(parts.password) if parts.password else None,
+            )
+        )
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": normalized, "https": normalized})
+    )
+
+
+def proxy_env(proxy: str | None) -> dict[str, str]:
+    """生成子进程代理环境变量。"""
+    env = {"NO_PROXY": LOCAL_NO_PROXY, "no_proxy": LOCAL_NO_PROXY}
+    normalized = normalize_spotify_proxy_or_empty(proxy)
+    if not normalized:
+        return env
+    if urlsplit(normalized).scheme in SOCKS_PROXY_SCHEMES:
+        env.update(
+            {
+                "ALL_PROXY": normalized,
+                "all_proxy": normalized,
+                "HTTPS_PROXY": normalized,
+                "https_proxy": normalized,
+            }
+        )
+    else:
+        env.update(
+            {
+                "HTTP_PROXY": normalized,
+                "http_proxy": normalized,
+                "HTTPS_PROXY": normalized,
+                "https_proxy": normalized,
+            }
+        )
+    return env
+
+
+# 出口 IP 探测目标列表与超时设置（秒）
+IP_PROBE_URLS = (
+    "https://api.ipify.org?format=json",
+    "https://ipinfo.io/json",
+    "http://ip-api.com/json",
+)
+PROXY_TEST_REQUEST_TIMEOUT = 3.0
+PROXY_TEST_TOTAL_TIMEOUT = 10.0
+
+
+def parse_public_ip(payload: bytes) -> str | None:
+    """解析探测响应中的 IP 地址。"""
+    try:
+        data = json.loads((payload or b"").decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    for key in ("ip", "query"):
+        value = data.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    return None
+
+
+def fetch_public_ip(url: str, opener, timeout: float) -> str:
+    """请求指定探测地址并获取公共 IP。"""
+    request = urllib.request.Request(url, headers={"User-Agent": "miair-next"})
+    if opener is None:
+        with urllib.request.urlopen(request, timeout=timeout) as resp:
+            payload = resp.read(4096)
+    else:
+        with opener.open(request, timeout=timeout) as resp:
+            payload = resp.read(4096)
+    ip = parse_public_ip(payload)
+    if not ip:
+        raise ValueError("响应中未找到 IP")
+    return ip
+
+
+def probe_exit_ip_sync(proxy: str) -> tuple[str | None, str | None]:
+    """同步探测当前代理出口 IP。"""
+    opener = build_proxy_opener(proxy) if proxy else None
+    errors: list[str] = []
+    for url in IP_PROBE_URLS:
+        try:
+            return fetch_public_ip(url, opener, PROXY_TEST_REQUEST_TIMEOUT), None
+        except Exception as e:  # noqa: BLE001
+            errors.append(f"{url}: {e}")
+    return None, "; ".join(errors)
+
+
+async def probe_proxy_exit_ip(proxy: str) -> dict:
+    """测试代理连通性并返回出口 IP 与耗时。"""
+    started = time.monotonic()
+    via = "proxy" if proxy else "direct"
+    ip: str | None = None
+    error: str | None = None
+    try:
+        ip, error = await asyncio.wait_for(
+            asyncio.to_thread(probe_exit_ip_sync, proxy),
+            timeout=PROXY_TEST_TOTAL_TIMEOUT,
+        )
+    except asyncio.TimeoutError:
+        error = "连接超时"
+    except Exception as e:  # noqa: BLE001
+        error = str(e)
+    elapsed_ms = int((time.monotonic() - started) * 1000)
+    ok = bool(ip)
+    return {
+        "ok": ok,
+        "ip": ip,
+        "elapsed_ms": elapsed_ms,
+        "via": via,
+        "error": None if ok else (error or "无法获取出口 IP"),
+    }
 
 
 def parse_active_device_change(line: str) -> bool | None:
@@ -144,8 +335,9 @@ class BinaryInfo:
 class SoloistBinary:
     """Soloist 二进制文件下载与版本管理"""
 
-    def __init__(self, data_dir: str):
+    def __init__(self, data_dir: str, proxy: str = ""):
         self.data_dir = data_dir
+        self.proxy = (proxy or "").strip()
         self.spotify_dir = os.path.join(data_dir, "spotify")
         self.bin_dir = os.path.join(self.spotify_dir, "bin")
         self.arch = detect_arch()
@@ -249,7 +441,24 @@ class SoloistBinary:
                     time.sleep(min(2.0 * attempt, 5.0))
         raise RuntimeError(f"Spotify Soloist 下载失败: {last_error}")
 
+    def _resolved_proxy(self) -> str:
+        """获取下载所用的规范化代理地址。"""
+        if not self.proxy:
+            return ""
+        return normalize_spotify_proxy_or_empty(self.proxy)
+
     def _download_to(self, url: str, dest: str, prefer_ipv4: bool = True) -> None:
+        parts = urlsplit(url)
+        if not parts.hostname:
+            raise ValueError(f"非法下载地址: {url}")
+        proxy = self._resolved_proxy()
+        if proxy:
+            self._download_via_proxy(url, dest, proxy)
+            return
+        self._download_direct(url, dest, prefer_ipv4=prefer_ipv4)
+
+    def _download_direct(self, url: str, dest: str, prefer_ipv4: bool = True) -> None:
+        """直连下载二进制文件（优先 IPv4）。"""
         parts = urlsplit(url)
         if not parts.hostname:
             raise ValueError(f"非法下载地址: {url}")
@@ -278,6 +487,17 @@ class SoloistBinary:
                     out.write(chunk)
         finally:
             conn.close()
+
+    def _download_via_proxy(self, url: str, dest: str, proxy: str) -> None:
+        """通过代理下载二进制文件。"""
+        opener = build_proxy_opener(proxy)
+        request = urllib.request.Request(url, headers={"User-Agent": "miair-next"})
+        with opener.open(request, timeout=DOWNLOAD_TIMEOUT) as resp:
+            status = getattr(resp, "status", None) or resp.getcode()
+            if status != 200:
+                raise RuntimeError(f"下载失败: HTTP {status}")
+            with open(dest, "wb") as out:
+                shutil.copyfileobj(resp, out, 64 * 1024)
 
     def _download_sync(self) -> None:
         os.makedirs(self.bin_dir, exist_ok=True)
@@ -320,6 +540,7 @@ class SoloistProcess:
         ws_port: int,
         initial_volume: int = 100,
         env: dict | None = None,
+        proxy: str = "",
     ):
         self.binary = binary
         self.data_dir = data_dir
@@ -327,8 +548,10 @@ class SoloistProcess:
         self.device_name = device_name
         self.ws_port = ws_port
         self.initial_volume = initial_volume
-        # 传递 PulseAudio UNIX Socket 环境变量
+        # 传递 PulseAudio UNIX Socket 与代理环境变量
         self.env = dict(env) if env else dict(os.environ)
+        self.proxy = (proxy or "").strip()
+        self.env.update(proxy_env(self.proxy))
         self.state_dir = os.path.join(data_dir, "spotify", "state")
         self.cache_dir = os.path.join(data_dir, "spotify", "cache")
         self.ready = asyncio.Event()

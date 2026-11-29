@@ -160,6 +160,8 @@ class Config:
     spotify_device_name: str = ""
     spotify_did: str = ""
     spotify_api_key: str = ""
+    # Spotify 代理配置（支持 http/https/socks5/socks5h，留空表示直连）
+    spotify_proxy: str = ""
     speakers: dict = field(default_factory=dict)
 
     # 保存配置的线程锁（类级别共享）

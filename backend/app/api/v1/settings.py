@@ -18,7 +18,12 @@ from app.core.masking import (
 )
 from app.engine.const import NEED_USE_PLAY_MUSIC_API
 from app.engine.const import VERSION as ENGINE_VERSION
-from app.models.schemas import SettingsPayload
+from app.engine.spotify.soloist import (
+    ProxyConfigError,
+    normalize_spotify_proxy,
+    probe_proxy_exit_ip,
+)
+from app.models.schemas import SettingsPayload, SpotifyProxyTestPayload
 from app.services.orchestrator import Orchestrator
 
 log = logging.getLogger("miair")
@@ -74,6 +79,7 @@ async def get_settings_api(
         "spotify_device_name": config.spotify_device_name,
         "spotify_did": config.spotify_did,
         "spotify_api_key": mask_secret(config.spotify_api_key),
+        "spotify_proxy": config.spotify_proxy,
     }
 
     speakers_info = {}
@@ -112,6 +118,16 @@ async def save_settings_api(
                 status_code=400,
                 detail="自建tg反代地址必须以 http:// 或 https:// 开头",
             )
+    # 校验并规范化代理配置
+    spotify_proxy: str | None = None
+    if payload.spotify_proxy is not None:
+        try:
+            spotify_proxy = normalize_spotify_proxy(payload.spotify_proxy)
+        except ProxyConfigError as e:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Spotify 代理地址无效: {e}",
+            ) from e
     if payload.account is not None:
         config.account = payload.account
     if payload.password is not None:
@@ -189,6 +205,8 @@ async def save_settings_api(
         config.spotify_api_key = unmask_secret(
             payload.spotify_api_key.strip(), config.spotify_api_key
         )
+    if spotify_proxy is not None:
+        config.spotify_proxy = spotify_proxy
 
     if payload.speakers:
         for did, speaker_data in payload.speakers.items():
@@ -204,3 +222,25 @@ async def save_settings_api(
     log.info("配置已保存, 正在热重启 DLNA/AirPlay 服务...")
     background.add_task(orch.restart_dlna_services)
     return {"ok": True, "message": "配置已保存, 服务正在重启"}
+
+
+@router.post("/settings/spotify/proxy-test")
+async def test_spotify_proxy_api(
+    payload: SpotifyProxyTestPayload,
+    config=Depends(get_engine_config),
+):
+    """测试 Spotify 代理连通性并探测出口 IP。"""
+    raw = payload.proxy if payload.proxy is not None else getattr(config, "spotify_proxy", "")
+    try:
+        proxy = normalize_spotify_proxy(raw)
+    except ProxyConfigError as e:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Spotify 代理地址无效: {e}",
+        ) from e
+    result = await probe_proxy_exit_ip(proxy)
+    log.info(
+        f"Spotify 代理测试: via={result['via']} ok={result['ok']} "
+        f"ip={result['ip'] or '-'} elapsed={result['elapsed_ms']}ms"
+    )
+    return result
