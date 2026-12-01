@@ -15,8 +15,8 @@ dependencies = [
     "python-jose[cryptography]>=3.4.0",
     "bcrypt>=4.0.0",
     "websockets>=12.0",
-    # SOCKS5 代理支持
-    "PySocks>=1.7",
+    # SOCKS5 代理支持（需 >=1.7.1 以启用 HTTPS 默认证书校验）
+    "PySocks>=1.7.1",
 ]
 
 [project.optional-dependencies]

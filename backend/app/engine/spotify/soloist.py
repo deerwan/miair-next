@@ -46,9 +46,19 @@ _VERSION_RE = re.compile(r"soloist\s+(\S+)\s+build\s+(\d+)\s+\((\d{8})\)")
 _EXPIRES_RE = re.compile(r"client expires in (\d+) days")
 
 # Spotify 代理协议与本地直连白名单
-ALLOWED_PROXY_SCHEMES = ("http", "https", "socks5", "socks5h")
+# urllib ProxyHandler 不支持与代理建立前置 TLS，https:// 会导致凭据明文发送且请求失败，故仅允许 http/socks5/socks5h
+ALLOWED_PROXY_SCHEMES = ("http", "socks5", "socks5h")
 SOCKS_PROXY_SCHEMES = ("socks5", "socks5h")
 LOCAL_NO_PROXY = "127.0.0.1,localhost,::1"
+# 需清理的宿主代理环境变量，确保代理留空时真正直连
+PROXY_ENV_KEYS = (
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+)
 _warned_proxies: set[str] = set()
 
 
@@ -64,19 +74,25 @@ def normalize_spotify_proxy(raw: str | None) -> str:
     candidate = value if "://" in value else f"http://{value}"
     if any(ch.isspace() for ch in candidate):
         raise ProxyConfigError("代理地址不能包含空格等空白字符")
-    parts = urlsplit(candidate)
-    scheme = (parts.scheme or "").lower()
-    if scheme not in ALLOWED_PROXY_SCHEMES:
-        raise ProxyConfigError(
-            f"不支持的代理协议 {scheme or '(空)'}, 仅支持 http/https/socks5/socks5h"
-        )
-    host = parts.hostname
-    if not host:
-        raise ProxyConfigError("代理地址缺少主机名")
+    # 统一捕获 urlsplit/hostname/port 的 ValueError 并转为配置错误
     try:
+        parts = urlsplit(candidate)
+        scheme = (parts.scheme or "").lower()
+        host = parts.hostname
         port = parts.port
     except ValueError as e:
-        raise ProxyConfigError(f"代理端口非法: {e}") from e
+        raise ProxyConfigError(f"代理地址格式非法: {e}") from e
+    if scheme not in ALLOWED_PROXY_SCHEMES:
+        if scheme == "https":
+            raise ProxyConfigError(
+                "不支持 https 代理（代理链路不提供 TLS 加密），"
+                "仅支持 http/socks5/socks5h，请改用 http:// 或 socks5h://"
+            )
+        raise ProxyConfigError(
+            f"不支持的代理协议 {scheme or '(空)'}, 仅支持 http/socks5/socks5h"
+        )
+    if not host:
+        raise ProxyConfigError("代理地址缺少主机名")
     if port is not None and not 0 < port <= 65535:
         raise ProxyConfigError(f"代理端口超出范围: {port}")
     auth = ""
@@ -105,13 +121,16 @@ def normalize_spotify_proxy_or_empty(raw: str | None) -> str:
 
 
 def build_proxy_opener(proxy: str):
-    """根据代理协议构建 urllib.request.OpenerDirector。"""
+    """根据代理协议构建 urllib.request.OpenerDirector。
+
+    HTTP 与 SOCKS5 代理认证均为明文协商，凭据仅应配置给可信内网代理。
+    """
     normalized = normalize_spotify_proxy(proxy)
     if not normalized:
         raise ProxyConfigError("代理地址为空, 无需构造 opener")
     parts = urlsplit(normalized)
     if parts.scheme in SOCKS_PROXY_SCHEMES:
-        # 动态导入 SOCKS 代理支持
+        # 动态导入 SOCKS 代理支持（需 PySocks>=1.7.1 以启用默认证书校验）
         import socks
         from sockshandler import SocksiPyHandler
 
@@ -131,7 +150,7 @@ def build_proxy_opener(proxy: str):
 
 
 def proxy_env(proxy: str | None) -> dict[str, str]:
-    """生成子进程代理环境变量。"""
+    """生成子进程代理环境变量（宿主代理变量清理由 build_subprocess_env 负责）。"""
     env = {"NO_PROXY": LOCAL_NO_PROXY, "no_proxy": LOCAL_NO_PROXY}
     normalized = normalize_spotify_proxy_or_empty(proxy)
     if not normalized:
@@ -154,6 +173,30 @@ def proxy_env(proxy: str | None) -> dict[str, str]:
                 "https_proxy": normalized,
             }
         )
+    return env
+
+
+def merge_no_proxy(existing: str | None) -> str:
+    """将本地直连白名单并入已有 NO_PROXY，保留原有条目。"""
+    tokens: list[str] = [t.strip() for t in (existing or "").split(",") if t.strip()]
+    for item in LOCAL_NO_PROXY.split(","):
+        if item not in tokens:
+            tokens.append(item)
+    return ",".join(tokens)
+
+
+def build_subprocess_env(base_env: dict[str, str], proxy: str | None) -> dict[str, str]:
+    """基于基础环境构建子进程环境变量：清理宿主代理变量、合并 NO_PROXY 并注入当前代理配置。"""
+    env = dict(base_env)
+    for key in PROXY_ENV_KEYS:
+        env.pop(key, None)
+    no_proxy = merge_no_proxy(env.get("NO_PROXY") or env.get("no_proxy"))
+    env["NO_PROXY"] = no_proxy
+    env["no_proxy"] = no_proxy
+    for key, value in proxy_env(proxy).items():
+        if key in ("NO_PROXY", "no_proxy"):
+            continue
+        env[key] = value
     return env
 
 
@@ -182,15 +225,21 @@ def parse_public_ip(payload: bytes) -> str | None:
     return None
 
 
+def _build_direct_opener() -> urllib.request.OpenerDirector:
+    """构造忽略宿主代理环境变量的直连 opener。"""
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+
+# 复用直连 opener，避免重复读取环境代理
+_DIRECT_OPENER = _build_direct_opener()
+
+
 def fetch_public_ip(url: str, opener, timeout: float) -> str:
-    """请求指定探测地址并获取公共 IP。"""
+    """请求指定探测地址并获取公共 IP（opener 为 None 时强制直连）。"""
     request = urllib.request.Request(url, headers={"User-Agent": "miair-next"})
-    if opener is None:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
-            payload = resp.read(4096)
-    else:
-        with opener.open(request, timeout=timeout) as resp:
-            payload = resp.read(4096)
+    target = opener if opener is not None else _DIRECT_OPENER
+    with target.open(request, timeout=timeout) as resp:
+        payload = resp.read(4096)
     ip = parse_public_ip(payload)
     if not ip:
         raise ValueError("响应中未找到 IP")
@@ -548,10 +597,11 @@ class SoloistProcess:
         self.device_name = device_name
         self.ws_port = ws_port
         self.initial_volume = initial_volume
-        # 传递 PulseAudio UNIX Socket 与代理环境变量
-        self.env = dict(env) if env else dict(os.environ)
+        # 传递 PulseAudio UNIX Socket 与代理环境变量（先清理宿主代理以保证留空时直连）
         self.proxy = (proxy or "").strip()
-        self.env.update(proxy_env(self.proxy))
+        self.env = build_subprocess_env(
+            dict(env) if env else dict(os.environ), self.proxy
+        )
         self.state_dir = os.path.join(data_dir, "spotify", "state")
         self.cache_dir = os.path.join(data_dir, "spotify", "cache")
         self.ready = asyncio.Event()

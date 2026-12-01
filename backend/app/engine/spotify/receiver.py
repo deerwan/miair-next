@@ -30,6 +30,13 @@ SPEAKER_ONLINE_CHECK_TICKS = 1
 # 音量控制关闭时的去重防抖与周期巡检间隔（秒）
 VOLUME_REASSERT_INTERVAL = 0.3
 VOLUME_GUARD_INTERVAL = 2.0
+# 未确认音量状态下的核对节流间隔（秒）
+VOLUME_RECONCILE_INTERVAL = 10.0
+# 活动设备状态轮询周期（秒）
+ACTIVE_POLL_INTERVAL = 5.0
+
+# 音量纠正告警去重哨兵（区分未告警与上报值为 None）
+_VOLUME_WARN_UNSET = object()
 
 
 def _coerce_volume(value) -> int | None:
@@ -93,6 +100,12 @@ class SpotifyReceiver:
         self._volume_boosted = False
         self._volume_assert_at = 0.0
         self._last_correction_volume: int | None = None
+        # 缓存音量是否已确认生效
+        self._volume_confirm_ok = False
+        # 上次核对真实音量的时间戳
+        self._volume_reconcile_at = 0.0
+        # 上次告警时的上报音量，用于相同状态去重
+        self._volume_last_warn: object = _VOLUME_WARN_UNSET
         self._audio_id = ""
         self._speaker_active = False
         self._speaker_offline = False
@@ -208,6 +221,9 @@ class SpotifyReceiver:
 
                 self._running = True
                 self._start_volume_applied = False
+                # 重连后重置确认状态，交由巡检重新核对
+                self._volume_confirm_ok = False
+                self._volume_reconcile_at = 0.0
                 self._last_cluster_status = "idle"
                 self._expiry_days = self._proc.expiry_days
                 # 周期轮询活动设备状态
@@ -389,6 +405,10 @@ class SpotifyReceiver:
 
     async def _restore_idle_volume(self) -> None:
         """将音箱硬件音量还原为配置的默认音量"""
+        if not self.volume_control_enabled:
+            # 音量控制关闭时由音箱侧管理音量，仅重置内部标记
+            self._volume_boosted = False
+            return
         if not self._volume_boosted:
             return
         self._volume_boosted = False
@@ -409,31 +429,69 @@ class SpotifyReceiver:
         """返回是否启用 Spotify 音量控制。"""
         return bool(getattr(self.config, "spotify_volume_control", True))
 
+    def _ws_volume_trusted(self) -> bool:
+        """判断 WebSocket 是否仍在线（断线后缓存音量不可信）。"""
+        ws = self._ws
+        if ws is None:
+            return False
+        connected = getattr(ws, "connected", None)
+        if connected is None:
+            return True
+        try:
+            return bool(connected.is_set())
+        except AttributeError:
+            return True
+
     async def _enforce_software_volume(self, reported: int | float | str | None = None) -> None:
         """在禁用音量控制时强制将 Spotify 软件音量重置为 100%。"""
         app_volume = _coerce_volume(reported)
         if app_volume == 100:
+            # 已达目标音量，直接确认
             self._volume = 100
+            self._volume_confirm_ok = True
             self._last_correction_volume = None
+            self._volume_last_warn = _VOLUME_WARN_UNSET
             return
         now = time.time()
         if (
-            app_volume is not None
+            self._volume_confirm_ok
+            and app_volume is not None
             and app_volume == self._last_correction_volume
             and now - self._volume_assert_at < VOLUME_REASSERT_INTERVAL
         ):
+            # 仅当上次下发已确认成功时启用去重窗口
             self._volume = 100
             return
         self._volume_assert_at = now
         self._last_correction_volume = app_volume
-        self._volume = 100
-        if self._ws is None:
+        ws = self._ws
+        if ws is None:
+            # 未连接时标记为未确认
+            self._volume = app_volume
+            self._volume_confirm_ok = False
             return
+        ok = False
+        error = ""
         try:
-            ok = await self._ws.send("set_volume", volume=100)
+            ok = await ws.send("set_volume", volume=100)
         except Exception as e:  # noqa: BLE001
-            log.debug(f"重置 Spotify 软件音量失败: {e}")
+            error = str(e)
+        if ok is not True:
+            # 未送达时保留上报值并标记未确认，交由下个巡检周期重试
+            self._volume = app_volume
+            self._volume_confirm_ok = False
+            warned = self._volume_last_warn
+            if warned is _VOLUME_WARN_UNSET or warned != app_volume:
+                self._volume_last_warn = app_volume
+                detail = f": {error}" if error else ""
+                log.warning(
+                    f"Spotify 软件音量重置未送达 (上报音量={app_volume}, 目标=100%){detail}, "
+                    f"将于下个巡检周期重试"
+                )
             return
+        self._volume = 100
+        self._volume_confirm_ok = True
+        self._volume_last_warn = _VOLUME_WARN_UNSET
         if app_volume is not None:
             log.info(
                 f"Spotify 音量控制已关闭, App 音量 {app_volume}% → 已拉回 100% "
@@ -455,6 +513,18 @@ class SpotifyReceiver:
         if task is not None and not task.done():
             task.cancel()
 
+    def _sync_volume_guard(self) -> None:
+        """按当前音量控制开关协调巡检任务启停（运行中切换设置时用）。"""
+        running = self._volume_guard_task is not None and not self._volume_guard_task.done()
+        if self.volume_control_enabled:
+            if running:
+                self._cancel_volume_guard()
+                log.info("Spotify 音量控制已开启, 停止音量巡检任务")
+            return
+        if self._running and not running:
+            self._start_volume_guard()
+            log.info("Spotify 音量控制已关闭, 启动音量巡检任务")
+
     async def _volume_guard_loop(self) -> None:
         """周期巡检并校准 Spotify 音量。"""
         try:
@@ -467,8 +537,14 @@ class SpotifyReceiver:
                     or self._ws is None
                 ):
                     continue
-                if self._volume == 100:
+                if self._volume_confirm_ok and self._volume == 100:
+                    # 已确认达到 100%，跳过本轮核对
                     continue
+                now = time.time()
+                if now - self._volume_reconcile_at < VOLUME_RECONCILE_INTERVAL:
+                    # 节流核对频率
+                    continue
+                self._volume_reconcile_at = now
                 # 刷新状态后按已知音量执行兜底纠正
                 try:
                     await self._ws.send("get_state")
@@ -522,11 +598,26 @@ class SpotifyReceiver:
         if target <= 0:
             return
         target = max(1, min(100, target))
-        if self._ws is not None:
-            ok = await self._ws.send("set_volume", volume=target)
-            log.info(f"Spotify 开播音量设为默认音量: {target}% (发送成功={ok})")
-            self._volume = target
-            self._volume_assert_at = time.time()
+        ws = self._ws
+        if ws is None:
+            # 未连接时不标记为已应用，待下个推流周期重试
+            return
+        ok = False
+        error = ""
+        try:
+            ok = await ws.send("set_volume", volume=target)
+        except Exception as e:  # noqa: BLE001
+            error = str(e)
+        if ok is not True:
+            detail = f": {error}" if error else ""
+            log.warning(
+                f"Spotify 开播音量设置未送达 (目标={target}%){detail}, 下个推流周期重试"
+            )
+            return
+        log.info(f"Spotify 开播音量设为默认音量: {target}% (发送成功={ok})")
+        self._volume = target
+        self._volume_confirm_ok = True
+        self._volume_assert_at = time.time()
         self._start_volume_applied = True
 
     async def _apply_start_volume(self) -> None:
@@ -599,7 +690,10 @@ class SpotifyReceiver:
         elif event_type == "playback_state":
             # 仅在收到确切激活信号时置为活动状态，避免历史状态覆盖
             if data.get("is_active") is True and not self._speaker_offline:
-                self._is_active = True
+                if not self._is_active:
+                    # 先置位活动状态，确保音量策略正常执行
+                    self._is_active = True
+                    await self._apply_device_volume_policy()
             await self._apply_playback(
                 data.get("status"), data.get("item"), data.get("volume")
             )
@@ -860,8 +954,13 @@ class SpotifyReceiver:
         """定时查询活动设备状态以校准本地状态"""
         try:
             while self._running:
-                await asyncio.sleep(5)
+                await asyncio.sleep(ACTIVE_POLL_INTERVAL)
+                # 运行中切换音量控制开关时同步启停巡检任务
+                self._sync_volume_guard()
                 if self._ws is not None:
+                    if not self._ws_volume_trusted():
+                        # 断线后失效确认状态，待巡检重新核对
+                        self._volume_confirm_ok = False
                     await self._ws.send("get_auth_state")
                 self._online_check_tick += 1
                 if self._online_check_tick >= SPEAKER_ONLINE_CHECK_TICKS:

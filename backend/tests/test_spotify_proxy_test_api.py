@@ -12,8 +12,10 @@ from fastapi.testclient import TestClient
 
 import app.engine.airplay  # noqa: F401 -- 先初始化 airplay 包, 单独运行本文件时避免 audio_stream 循环导入
 from app.core.config import get_settings
+from app.core.masking import MASKED_TOKEN
 from app.core.security import login_limiter
 from app.db import store
+from app.engine.config import Config
 from app.engine.spotify import soloist as soloist_mod
 from app.main import create_app
 
@@ -69,14 +71,20 @@ class TestParsePublicIp:
 
 
 class TestFetchPublicIp:
-    def test_direct_uses_urlopen(self, monkeypatch):
+    def test_direct_uses_direct_opener_not_urlopen(self, monkeypatch):
+        # 直连分支必须走空 ProxyHandler 的 opener, 不能用裸 urlopen (会误读 https_proxy)
         calls: list[tuple] = []
 
-        def fake_urlopen(request, timeout):
-            calls.append((request.full_url, timeout))
-            return _FakeResponse(b'{"ip": "203.0.113.7"}')
+        class FakeDirectOpener:
+            def open(self, request, timeout):
+                calls.append((request.full_url, timeout))
+                return _FakeResponse(b'{"ip": "203.0.113.7"}')
 
-        monkeypatch.setattr(soloist_mod.urllib.request, "urlopen", fake_urlopen)
+        def fail_urlopen(*args, **kwargs):
+            raise AssertionError("直连分支不应使用 urllib.request.urlopen")
+
+        monkeypatch.setattr(soloist_mod, "_DIRECT_OPENER", FakeDirectOpener())
+        monkeypatch.setattr(soloist_mod.urllib.request, "urlopen", fail_urlopen)
         ip = soloist_mod.fetch_public_ip("https://api.ipify.org?format=json", None, 3.0)
         assert ip == "203.0.113.7"
         assert calls == [("https://api.ipify.org?format=json", 3.0)]
@@ -252,6 +260,46 @@ class TestProxyTestEndpoint:
         assert resp.status_code == 400
         assert "Spotify 代理地址无效" in resp.json()["detail"]
 
+    def test_malformed_ipv6_proxy_returns_400_not_500(self, monkeypatch):
+        # 修复前 urlsplit 的 ValueError 会逸出成 500
+        async def fake_probe(proxy):  # pragma: no cover - 不应被调用
+            raise AssertionError("非法代理不应发起探测")
+
+        monkeypatch.setattr("app.api.v1.settings.probe_proxy_exit_ip", fake_probe)
+        self._install_config()
+        resp = client.post(
+            "/api/v1/settings/spotify/proxy-test",
+            json={"proxy": "http://[::1"},
+            headers=_auth_headers(),
+        )
+        assert resp.status_code == 400
+        assert "格式非法" in resp.json()["detail"]
+
+    def test_masked_proxy_falls_back_to_saved(self, monkeypatch):
+        # 前端点"测试"时可能原样回传读取到的脱敏串, 必须回退到已存真实配置
+        seen: list[str] = []
+
+        async def fake_probe(proxy):
+            seen.append(proxy)
+            return {
+                "ok": True,
+                "ip": "203.0.113.12",
+                "elapsed_ms": 7,
+                "via": "proxy",
+                "error": None,
+            }
+
+        monkeypatch.setattr("app.api.v1.settings.probe_proxy_exit_ip", fake_probe)
+        self._install_config("http://u:secret@127.0.0.1:7890")
+        resp = client.post(
+            "/api/v1/settings/spotify/proxy-test",
+            json={"proxy": f"http://u:{MASKED_TOKEN}@127.0.0.1:7890"},
+            headers=_auth_headers(),
+        )
+        assert resp.status_code == 200
+        assert seen == ["http://u:secret@127.0.0.1:7890"]
+        assert resp.json()["ok"] is True
+
     def test_requires_auth(self):
         self._install_config()
         resp = client.post(
@@ -259,3 +307,34 @@ class TestProxyTestEndpoint:
         )
         assert resp.status_code == 401
         assert resp.json()["detail"] == "未登录"
+
+
+class TestSettingsProxyMasking:
+    @staticmethod
+    def _install_orchestrator(conf_dir: str, proxy: str):
+        """装配一个足够支持 GET /settings 的 orchestrator, 代理配置用真实 Config。"""
+        config = Config(conf_path=conf_dir, spotify_proxy=proxy)
+        client.app.state.orchestrator = SimpleNamespace(
+            config=config,
+            dlna_running=False,
+            renderers=[],
+            airplay_manager=None,
+            airplay2_available=False,
+            airplay2_running=False,
+            airplay2_error="",
+        )
+        return config
+
+    def test_get_settings_masks_proxy_password(self, tmp_path):
+        self._install_orchestrator(str(tmp_path), "http://u:secret@127.0.0.1:7890")
+        resp = client.get("/api/v1/settings", headers=_auth_headers())
+        assert resp.status_code == 200
+        # 口令被脱敏, scheme/host/port 保留 (前端可原样回传)
+        assert resp.json()["spotify_proxy"] == f"http://u:{MASKED_TOKEN}@127.0.0.1:7890"
+
+    def test_get_settings_proxy_without_password_unchanged(self, tmp_path):
+        self._install_orchestrator(str(tmp_path), "socks5h://127.0.0.1:1080")
+        resp = client.get("/api/v1/settings", headers=_auth_headers())
+        assert resp.status_code == 200
+        assert resp.json()["spotify_proxy"] == "socks5h://127.0.0.1:1080"
+

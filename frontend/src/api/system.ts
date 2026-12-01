@@ -48,6 +48,7 @@ export interface Settings {
   spotify_device_name: string
   spotify_did: string
   spotify_api_key: string
+  /** Soloist 代理（支持 http / socks5 / socks5h）；读取时口令脱敏，原样回传由后端还原 */
   spotify_proxy: string
   speakers: Record<string, SpeakerSetting>
   need_use_play_music_api: string[]

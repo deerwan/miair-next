@@ -12,8 +12,10 @@ from app.api.deps import get_engine_config, get_orchestrator
 from app.core.masking import (
     mask_cookie,
     mask_devices,
+    mask_proxy_url,
     mask_secret,
     unmask_cookie,
+    unmask_proxy_url,
     unmask_secret,
 )
 from app.engine.const import NEED_USE_PLAY_MUSIC_API
@@ -79,7 +81,8 @@ async def get_settings_api(
         "spotify_device_name": config.spotify_device_name,
         "spotify_did": config.spotify_did,
         "spotify_api_key": mask_secret(config.spotify_api_key),
-        "spotify_proxy": config.spotify_proxy,
+        # 仅脱敏代理 URL 中的口令，保留 scheme/host/port 以便前端编辑与回传还原
+        "spotify_proxy": mask_proxy_url(config.spotify_proxy),
     }
 
     speakers_info = {}
@@ -122,7 +125,10 @@ async def save_settings_api(
     spotify_proxy: str | None = None
     if payload.spotify_proxy is not None:
         try:
-            spotify_proxy = normalize_spotify_proxy(payload.spotify_proxy)
+            # 先还原脱敏口令再规范化；空串表示清空（直连）
+            spotify_proxy = normalize_spotify_proxy(
+                unmask_proxy_url(payload.spotify_proxy, config.spotify_proxy)
+            )
         except ProxyConfigError as e:
             raise HTTPException(
                 status_code=400,
@@ -231,6 +237,8 @@ async def test_spotify_proxy_api(
 ):
     """测试 Spotify 代理连通性并探测出口 IP。"""
     raw = payload.proxy if payload.proxy is not None else getattr(config, "spotify_proxy", "")
+    # 还原前端回传的脱敏口令，避免使用占位符发起探测
+    raw = unmask_proxy_url(raw, getattr(config, "spotify_proxy", ""))
     try:
         proxy = normalize_spotify_proxy(raw)
     except ProxyConfigError as e:

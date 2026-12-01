@@ -1,5 +1,7 @@
 """敏感信息脱敏工具 (cookie / 设备信息)"""
 
+from urllib.parse import urlsplit, urlunsplit
+
 # passToken 在返回给前端时使用的完整脱敏占位符 (不是真实凭据)
 MASKED_TOKEN = "********"
 
@@ -88,6 +90,83 @@ def unmask_secret(new_value: str, current_value: str) -> str:
     if new_value and MASKED_TOKEN in new_value:
         return current_value
     return new_value
+
+
+def mask_proxy_url(value: str) -> str:
+    """脱敏代理 URL 中的口令（保留 scheme、用户名与主机端口）。
+
+    无口令时原样返回；URL 解析失败时返回 MASKED_TOKEN 以避免泄露凭据。
+    """
+    if not value:
+        return value
+    candidate = value if "://" in value else f"http://{value}"
+    try:
+        parts = urlsplit(candidate)
+        netloc = parts.netloc
+    except ValueError:
+        return MASKED_TOKEN
+    if "@" not in netloc:
+        return value
+    userinfo, _, hostinfo = netloc.rpartition("@")
+    user, sep, _password = userinfo.partition(":")
+    if not sep:
+        return value  # 仅含用户名，无口令
+    masked = urlunsplit(
+        (
+            parts.scheme,
+            f"{user}:{MASKED_TOKEN}@{hostinfo}",
+            parts.path,
+            parts.query,
+            parts.fragment,
+        )
+    )
+    # 仅在原值包含 scheme 时保留 scheme
+    return masked if "://" in value else masked.split("://", 1)[-1]
+
+
+def _split_proxy_url(value: str):
+    """解析代理 URL 为 SplitResult，失败时返回 None。"""
+    candidate = value if "://" in value else f"http://{value}"
+    try:
+        return urlsplit(candidate)
+    except ValueError:
+        return None
+
+
+def _proxy_userinfo_password(value: str) -> str | None:
+    """提取代理 URL 中的口令，无口令时返回 None。"""
+    parts = _split_proxy_url(value or "")
+    if parts is None or "@" not in parts.netloc:
+        return None
+    userinfo = parts.netloc.rpartition("@")[0]
+    _user, sep, password = userinfo.partition(":")
+    return password if sep else None
+
+
+def unmask_proxy_url(new_value: str, current_value: str) -> str:
+    """将带脱敏占位符的代理 URL 还原为已存口令。
+
+    仅替换口令部分，保留新值中修改的 scheme、主机、端口与用户名；空串按直连原样返回。
+    """
+    if not new_value or MASKED_TOKEN not in new_value:
+        return new_value
+    parts = _split_proxy_url(new_value)
+    if parts is None:
+        # 无法解析时回退为已存配置
+        return current_value
+    if "@" not in parts.netloc:
+        return new_value
+    userinfo, _, hostinfo = parts.netloc.rpartition("@")
+    user, sep, _password = userinfo.partition(":")
+    if not sep:
+        return new_value
+    password = _proxy_userinfo_password(current_value or "")
+    restored = f"{user}:{password}@{hostinfo}" if password else f"{user}@{hostinfo}"
+    rebuilt = urlunsplit(
+        (parts.scheme, restored, parts.path, parts.query, parts.fragment)
+    )
+    # 仅在原值包含 scheme 时保留 scheme
+    return rebuilt if "://" in new_value else rebuilt.split("://", 1)[-1]
 
 
 def mask_devices(device_list, required_fields=None):

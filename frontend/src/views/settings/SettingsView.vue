@@ -175,6 +175,8 @@
                     <n-space align="center" :size="8" style="width: 100%">
                       <n-input
                         v-model:value="form.spotify_proxy"
+                        type="password"
+                        show-password-on="click"
                         placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
                         clearable
                         style="flex: 1"
@@ -188,7 +190,10 @@
                       连接失败：{{ proxyTestResult.error }}
                     </n-text>
                     <n-text v-else depth="3" class="field-tip">
-                      用于 Soloist 下载与联网播放（支持 http/https/socks5），留空直连。
+                      用于 Soloist 下载与联网播放（支持 http / socks5 / socks5h），留空直连；「测试」按当前输入探测，无需先保存。
+                    </n-text>
+                    <n-text depth="3" class="field-tip">
+                      代理链路不提供加密，凭据仅应配置给可信内网代理；已保存口令以 ******** 脱敏展示，未修改时自动保留。
                     </n-text>
                   </div>
                 </n-form-item>
@@ -504,7 +509,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NSpace, NFlex, NCard, NForm, NFormItem, NSwitch, NInputNumber, NInput, NSelect, NButton, NSpin,
@@ -781,6 +786,8 @@ async function save() {
       payload.default_audio_id = ''
     }
     await saveSettings(payload)
+    // 保存成功后旧测试结论失效
+    invalidateProxyTest()
     Object.assign(savedAirplay, {
       mode: payload.airplay_mode, target: payload.airplay2_target_did,
       port: payload.airplay2_port, latency: payload.airplay2_output_latency_ms,
@@ -881,24 +888,42 @@ const spotifyActionLoading = ref(false)
 // Soloist 代理连通性测试状态
 const proxyTesting = ref(false)
 const proxyTestResult = ref<SpotifyProxyTestResult | null>(null)
+// 请求序号，确保仅最新一次测试写入结果并控制 loading
+let proxyTestSeq = 0
 let spotifyTimer: ReturnType<typeof setInterval> | undefined
 
+// 输入变更或保存后作废旧测试结论
+function invalidateProxyTest() {
+  proxyTestSeq += 1
+  proxyTestResult.value = null
+  proxyTesting.value = false
+}
+
+watch(() => form.spotify_proxy, invalidateProxyTest)
+
 async function testProxy() {
+  const proxy = form.spotify_proxy.trim()
+  const seq = ++proxyTestSeq
   proxyTesting.value = true
   proxyTestResult.value = null
-  const proxy = form.spotify_proxy.trim()
+  // 二次校验序号与当前输入，防止超时较长的旧响应覆盖新状态
+  const isCurrent = () => seq === proxyTestSeq && form.spotify_proxy.trim() === proxy
   try {
-    proxyTestResult.value = await testSpotifyProxy(proxy)
+    const result = await testSpotifyProxy(proxy)
+    if (isCurrent()) proxyTestResult.value = result
   } catch (e: any) {
+    if (!isCurrent()) return
     proxyTestResult.value = {
       ok: false,
       ip: null,
       elapsed_ms: 0,
       via: proxy ? 'proxy' : 'direct',
+      // 透传后端 400 的 detail 信息
       error: e.response?.data?.detail || e.message || '请求失败',
     }
   } finally {
-    proxyTesting.value = false
+    // 仅由最新请求解除 loading
+    if (seq === proxyTestSeq) proxyTesting.value = false
   }
 }
 

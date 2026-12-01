@@ -901,15 +901,20 @@ class _FakePulse:
 
 
 class _FakeWs:
-    def __init__(self, ok: bool = True, fail_times: int = 0):
+    def __init__(self, ok: bool = True, fail_times: int = 0, raise_times: int = 0):
         self.sent: list[tuple[str, dict]] = []
         self.ok = ok
         self.fail_times = fail_times
+        # 模拟 send 直接抛异常（例如底层连接已被销毁）
+        self.raise_times = raise_times
         self.connected = asyncio.Event()
         self.connected.set()
 
     async def send(self, command: str, **fields) -> bool:
         self.sent.append((command, fields))
+        if self.raise_times > 0:
+            self.raise_times -= 1
+            raise RuntimeError("ws send boom")
         if self.fail_times > 0:
             self.fail_times -= 1
             return False
@@ -1120,6 +1125,29 @@ class TestSpotifyVolumeControlSwitch:
         asyncio.run(scenario())
 
 
+    def test_switch_off_playback_state_activation_applies_default_volume_once(self):
+        """playback_state 激活本机时也要应用硬件音量策略, 已激活时不重复应用。"""
+        receiver, controller, ws = self._receiver(False, False)  # 不跟随设备音量, default=38
+
+        async def scenario():
+            receiver._running = True
+            receiver._is_active = False
+            await receiver._on_ws_event(
+                {"type": "playback_state", "status": "idle", "is_active": True, "volume": 100}
+            )
+            assert receiver._is_active is True
+            assert controller.volumes == [38], f"激活时应设为默认音量: {controller.volumes}"
+            # 已是活动设备: 后续 playback_state 不应重复写硬件音量
+            await receiver._on_ws_event(
+                {"type": "playback_state", "status": "idle", "is_active": True, "volume": 100}
+            )
+            assert controller.volumes == [38], f"已激活时不应重复改写硬件: {controller.volumes}"
+            await receiver.stop()
+            assert controller.volumes == [38], f"关闭音量控制时停止不应改写硬件: {controller.volumes}"
+
+        asyncio.run(scenario())
+
+
 class TestSpotifyVolumeRampCorrection:
     """测试音量纠偏与周期巡检逻辑。"""
 
@@ -1230,21 +1258,67 @@ class TestSpotifyVolumeRampCorrection:
         asyncio.run(scenario())
 
     def test_periodic_guard_skips_when_volume_100(self, monkeypatch):
+        """缓存 100% 且已确认时巡检只做低成本跳过，未确认态必须核对。"""
         from app.engine.spotify import receiver as receiver_mod
 
         receiver, controller, ws = self._receiver()
         receiver._running = True
         receiver._paired = True
         receiver._volume = 100
+        receiver._volume_confirm_ok = True  # 已确认生效的 100%
         monkeypatch.setattr(receiver_mod, "VOLUME_GUARD_INTERVAL", 0.02)
+        monkeypatch.setattr(receiver_mod, "VOLUME_RECONCILE_INTERVAL", 10.0)
 
         async def scenario():
             receiver._start_volume_guard()
-            await asyncio.sleep(0.1)
-            assert ws.sent == [], ws.sent
+            await asyncio.sleep(0.2)  # 相当于巡检跑了 10 个周期
+            assert ws.sent == [], f"已确认 100% 时不应高频核对: {ws.sent}"
+            # 未确认态（例如上次下发失败）必须真正核对, 不能被跳过逻辑短路
+            receiver._volume_confirm_ok = False
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if any(cmd == "get_state" for cmd, _ in ws.sent):
+                    break
+            assert any(cmd == "get_state" for cmd, _ in ws.sent), f"未确认态应核对: {ws.sent}"
+            # 缓存值可疑（非 100）时还必须重新下发纠正, 而不是继续认账
+            receiver._volume = 40
+            receiver._volume_confirm_ok = False
+            receiver._volume_reconcile_at = 0.0
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if self._volume_cmds(ws) == [100]:
+                    break
+            assert self._volume_cmds(ws) == [100], f"可疑缓存值应重新下发 100: {ws.sent}"
+            assert receiver._volume == 100
+            assert receiver._volume_confirm_ok is True
             receiver._cancel_volume_guard()
             await asyncio.sleep(0)
             assert receiver._volume_guard_task is None
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_periodic_guard_reconcile_is_throttled(self, monkeypatch):
+        """未确认态核对也需节流: 核对间隔内不会重复发 get_state。"""
+        from app.engine.spotify import receiver as receiver_mod
+
+        receiver, controller, ws = self._receiver()
+        receiver._running = True
+        receiver._paired = True
+        receiver._volume = 100
+        receiver._volume_confirm_ok = False  # 未确认, 但核对已被节流
+        monkeypatch.setattr(receiver_mod, "VOLUME_GUARD_INTERVAL", 0.02)
+        monkeypatch.setattr(receiver_mod, "VOLUME_RECONCILE_INTERVAL", 10.0)
+        receiver._volume_reconcile_at = time.time()  # 刚核对过
+
+        async def scenario():
+            receiver._start_volume_guard()
+            await asyncio.sleep(0.2)
+            assert ws.sent == [], f"节流窗口内不应核对: {ws.sent}"
+            receiver._cancel_volume_guard()
+            await asyncio.sleep(0)
+            assert receiver._volume_guard_task is None
+            await receiver.stop()
 
         asyncio.run(scenario())
 
@@ -1274,6 +1348,212 @@ class TestSpotifyVolumeRampCorrection:
             receiver._running = True
             receiver._start_volume_guard()
             assert receiver._volume_guard_task is None
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+
+class TestSpotifyVolumeFailureRecovery:
+    """测试音量下发失败后的回滚与重试（不确认即不认账）。"""
+
+    @staticmethod
+    def _software_receiver():
+        """关闭音量控制模式的接收器: 软件音量应恒为 100%。"""
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.spotify_volume_control = False
+        config.follow_device_volume = True
+        config.default_volume = 38
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        ws = _FakeWs()
+        receiver._ws = ws
+        return receiver, controller, ws
+
+    @staticmethod
+    def _volume_cmds(ws) -> list:
+        return [fields.get("volume") for cmd, fields in ws.sent if cmd == "set_volume"]
+
+    def test_send_false_keeps_real_volume_and_retries_next_cycle(self, monkeypatch):
+        """send 返回 False 时不得把缓存音量置 100, 下一巡检周期必须真正重试。"""
+        from app.engine.spotify import receiver as receiver_mod
+
+        receiver, controller, ws = self._software_receiver()
+        ws.fail_times = 1  # 首次 set_volume 未送达
+
+        async def scenario():
+            receiver._running = True
+            await receiver._on_ws_event({"type": "volume_changed", "volume": 40})
+            assert receiver._volume == 40, f"失败时不得伪装成 100: {receiver._volume}"
+            assert receiver._volume_confirm_ok is False
+            assert self._volume_cmds(ws) == [100], ws.sent
+            # 下一巡检周期: 绕过 0.3s 去重窗口, 重新下发并纠正
+            receiver._paired = True
+            monkeypatch.setattr(receiver_mod, "VOLUME_GUARD_INTERVAL", 0.02)
+            receiver._start_volume_guard()
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if len(self._volume_cmds(ws)) >= 2:
+                    break
+            assert self._volume_cmds(ws) == [100, 100], ws.sent
+            assert any(cmd == "get_state" for cmd, _ in ws.sent), ws.sent
+            assert receiver._volume == 100
+            assert receiver._volume_confirm_ok is True
+            receiver._cancel_volume_guard()
+            await asyncio.sleep(0)
+            assert receiver._volume_guard_task is None
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_send_exception_keeps_real_volume_and_retries_next_cycle(self, monkeypatch):
+        """send 抛异常时同样保留真实音量并可在下一周期纠正。"""
+        from app.engine.spotify import receiver as receiver_mod
+
+        receiver, controller, ws = self._software_receiver()
+        ws.raise_times = 1  # 首次 set_volume 直接抛异常
+
+        async def scenario():
+            receiver._running = True
+            await receiver._on_ws_event({"type": "playback_state", "volume": 55})
+            assert receiver._volume == 55, f"异常时不得伪装成 100: {receiver._volume}"
+            assert receiver._volume_confirm_ok is False
+            assert self._volume_cmds(ws) == [100], ws.sent
+            receiver._paired = True
+            monkeypatch.setattr(receiver_mod, "VOLUME_GUARD_INTERVAL", 0.02)
+            receiver._start_volume_guard()
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if len(self._volume_cmds(ws)) >= 2:
+                    break
+            assert self._volume_cmds(ws) == [100, 100], ws.sent
+            assert receiver._volume == 100
+            assert receiver._volume_confirm_ok is True
+            receiver._cancel_volume_guard()
+            await asyncio.sleep(0)
+            assert receiver._volume_guard_task is None
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_prepare_start_volume_retries_after_send_failure(self):
+        """开播音量下发失败时不得写入缓存/置已应用, 下次推流周期可重试成功。"""
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.default_volume = 38  # 音量控制默认开启
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        ws = _FakeWs(fail_times=1)
+        receiver._ws = ws
+
+        async def scenario():
+            await receiver._prepare_start_volume()
+            assert receiver._start_volume_applied is False, "下发失败不应标记为已应用"
+            assert receiver._volume is None, f"下发失败不应写入缓存音量: {receiver._volume}"
+            assert self._volume_cmds(ws) == [38], ws.sent
+            await receiver._prepare_start_volume()
+            assert receiver._start_volume_applied is True
+            assert receiver._volume == 38
+            assert self._volume_cmds(ws) == [38, 38], ws.sent
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_prepare_start_volume_retries_after_send_exception(self):
+        """开播音量下发抛异常时同样可在下次重试。"""
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.default_volume = 38
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        ws = _FakeWs(raise_times=1)
+        receiver._ws = ws
+
+        async def scenario():
+            await receiver._prepare_start_volume()
+            assert receiver._start_volume_applied is False
+            assert receiver._volume is None
+            await receiver._prepare_start_volume()
+            assert receiver._start_volume_applied is True
+            assert receiver._volume == 38
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_restore_idle_volume_respects_switch_off(self):
+        """关闭音量控制时停止播放不得改写硬件音量, 只清理内部状态。"""
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.spotify_volume_control = False
+        config.default_volume = 38
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        receiver._ws = _FakeWs()
+        receiver._volume_boosted = True  # 历史遗留的已提升标记
+
+        async def scenario():
+            await receiver._restore_idle_volume()
+            assert controller.volumes == [], f"关闭音量控制时不应改写硬件: {controller.volumes}"
+            assert receiver._volume_boosted is False, "内部状态仍应清理"
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_restore_idle_volume_keeps_legacy_behavior_when_switch_on(self):
+        """开启音量控制时停止播放仍恢复 default_volume。"""
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.spotify_volume_control = True
+        config.default_volume = 38
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        receiver._ws = _FakeWs()
+        receiver._volume_boosted = True
+
+        async def scenario():
+            await receiver._restore_idle_volume()
+            assert controller.volumes == [38], controller.volumes
+            assert receiver._volume_boosted is False
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_runtime_toggle_starts_and_cancels_volume_guard(self, monkeypatch):
+        """运行中切换开关: 关闭后轮询启动巡检任务, 重新开启后取消。"""
+        from app.engine.spotify import receiver as receiver_mod
+
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.spotify_volume_control = True
+        config.follow_device_volume = True
+        config.default_volume = 38
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        receiver._ws = _FakeWs()
+        monkeypatch.setattr(receiver_mod, "ACTIVE_POLL_INTERVAL", 0.02)
+
+        async def scenario():
+            receiver._running = True
+            receiver._active_poll_task = asyncio.create_task(receiver._poll_active_state())
+            await asyncio.sleep(0.1)
+            assert receiver._volume_guard_task is None, "开启音量控制时不应启动巡检"
+            # 用户在设置页关闭音量控制
+            receiver.config.spotify_volume_control = False
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if receiver._volume_guard_task is not None:
+                    break
+            assert receiver._volume_guard_task is not None, "关闭音量控制后应启动巡检任务"
+            task = receiver._volume_guard_task
+            # 重新开启音量控制
+            receiver.config.spotify_volume_control = True
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if receiver._volume_guard_task is None:
+                    break
+            assert receiver._volume_guard_task is None, "重新开启后应取消巡检任务"
+            await asyncio.sleep(0.05)
+            assert task.done(), "旧巡检任务应已结束"
             await receiver.stop()
 
         asyncio.run(scenario())

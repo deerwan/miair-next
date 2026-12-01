@@ -76,6 +76,7 @@ pydantic-core==2.50.1
     # via pydantic
 pygments==2.21.0
     # via rich
+# 1.7.0 默认不校验 HTTPS 证书，不可降级
 pysocks==1.7.1
     # via miair-next (pyproject.toml)
 python-jose==3.5.0
