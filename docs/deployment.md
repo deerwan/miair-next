@@ -28,9 +28,37 @@ docker run -d \
 
 ### 方式三:docker compose
 
+项目根目录提供 `docker-compose.yml`,内容如下:
+
+```yaml
+services:
+  miair-next:
+    image: mrdeer1997/miair-next:latest
+    container_name: miair-next
+    # DLNA (SSDP 1900/udp) 与 AirPlay (mDNS 5353/udp) 依赖组播,
+    # 必须使用 host 网络, 否则无法被投送端发现
+    network_mode: host
+    restart: unless-stopped
+    environment:
+      # Web 管理后台端口 (host 网络下直接监听宿主机, 无需端口映射)
+      - MIAIR_WEB_PORT=8300
+      # 检查更新用的 GitHub 仓库 (Releases API)
+      - MIAIR_GITHUB_REPO=deerwan/miair-next
+      # JWT 有效期 (小时)
+      - MIAIR_TOKEN_EXPIRE_HOURS=24
+    volumes:
+      # 持久化: 管理员账号 / JWT 密钥 / 小米账号与音箱配置
+      - ./data:/app/data
+```
+
+在存放该文件的目录执行:
+
 ```bash
+mkdir -p data
 docker compose up -d
 ```
+
+说明:host 网络下直接绑定宿主机端口,不要写端口映射;改 Web 端口只需修改 `MIAIR_WEB_PORT`。`MIAIR_GITHUB_REPO` 用于「检查更新」读取 Releases,`MIAIR_TOKEN_EXPIRE_HOURS` 控制登录有效期。`./data` 必须保留,否则账号与配置无法持久化。
 
 启动后访问 `http://<宿主机IP>:8300`,首次访问将引导创建管理员账号,登录后在「账号配置」中填入小米账号 / Cookie 并选择音箱。
 

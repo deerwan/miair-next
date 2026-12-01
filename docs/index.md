@@ -51,14 +51,5 @@ DLNA / AirPlay 依赖组播发现，**必须使用 host 网络**，仅支持 **L
 
 ## 管理后台预览
 
-![MiAir Next 管理后台](/preview.png)
+![MiAir Next 管理后台](https://img.lllh.de/file/1796165056314_image.png)
 
-## Star 趋势
-
-如果这个项目对您有所帮助，欢迎点亮一个 Star ⭐，感谢您的支持！
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date&amp;theme=dark" />
-  <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date" />
-  <img alt="Star-History" src="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date" />
-</picture>

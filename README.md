@@ -22,7 +22,9 @@ MiAir Next 让小米小爱音箱化身 **DLNA 渲染器**、**AirPlay 接收器*
 
 本项目在 [MiAir](https://github.com/KiriChen-Wind/MiAir) 协议层的基础上重构：后端改用 **FastAPI**，前端使用 **Vue 3 + Vite + Naive UI** 自建轻量管理后台，通过 GitHub Actions 云端构建多架构 Docker 镜像，一条命令即可部署。
 
-![preview](img/image.png)
+![image.png](https://img.lllh.de/file/1796165056314_image.png)
+![image.png](https://img.lllh.de/file/1796165180119_image.png)
+![image.png](https://img.lllh.de/file/1796165211450_image.png)
 
 ---
 
@@ -106,16 +108,3 @@ AirPlay 接收端核心实现基于 [airplay2-receiver](https://github.com/opena
 
 感谢 [LINUX DO](https://linux.do/) 社区。
 
----
-
-# ⭐ Star 趋势
-
-**如果这个项目对您有所帮助，欢迎点亮一个 Star ⭐，感谢您的支持！**
-
-<a href="https://github.com/deerwan/miair-next">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date&amp;theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date" />
-   <img alt="Star-History" src="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date" />
- </picture>
-</a>

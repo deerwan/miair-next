@@ -22,7 +22,9 @@ MiAir Next turns your Xiaomi XiaoAI speaker into a **DLNA renderer**, an **AirPl
 
 Built on top of the protocol layer from [MiAir](https://github.com/KiriChen-Wind/MiAir), the project has been reworked: the backend now uses **FastAPI**, while the frontend is a self-built lightweight admin dashboard with **Vue 3 + Vite + Naive UI**. Multi-architecture Docker images are built in the cloud via GitHub Actions, so you can deploy with a single command.
 
-![preview](img/image.png)
+![image.png](https://img.lllh.de/file/1796165056314_image.png)
+![image.png](https://img.lllh.de/file/1796165180119_image.png)
+![image.png](https://img.lllh.de/file/1796165211450_image.png)
 
 ---
 
@@ -106,16 +108,3 @@ The AirPlay receiver core is based on [airplay2-receiver](https://github.com/ope
 
 Thanks to the [LINUX DO](https://linux.do/) community.
 
----
-
-# ⭐ Star History
-
-**If this project helps you, please consider giving it a Star ⭐. Thank you for your support!**
-
-<a href="https://github.com/deerwan/miair-next">
- <picture>
-   <source media="(prefers-color-scheme: dark)" srcset="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date&amp;theme=dark" />
-   <source media="(prefers-color-scheme: light)" srcset="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date" />
-   <img alt="Star-History" src="https://api.star-history.com/svg?repos=deerwan%2Fmiair-next&amp;type=Date" />
- </picture>
-</a>

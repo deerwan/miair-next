@@ -20,4 +20,12 @@ docker run -d \
   mrdeer1997/miair-next:latest
 ```
 
+或使用 Docker Compose（先下载项目提供的 `docker-compose.yml`）：
+
+```bash
+mkdir -p data
+curl -fsSL https://raw.githubusercontent.com/deerwan/miair-next/main/docker-compose.yml -o docker-compose.yml
+docker compose up -d
+```
+
 启动后访问 `http://<宿主机IP>:8300`，首次访问将引导创建管理员账号，登录后在「账号配置」中填入小米账号 / Cookie 并选择音箱。
