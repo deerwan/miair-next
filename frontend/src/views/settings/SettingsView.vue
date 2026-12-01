@@ -144,6 +144,14 @@
                     </n-text>
                   </div>
                 </n-form-item>
+                <n-form-item label="Spotify 音量控制">
+                  <div class="field-with-tip">
+                    <n-switch v-model:value="form.spotify_volume_control" />
+                    <n-text depth="3" class="field-tip">
+                      关闭时 Spotify 音量固定 100%，音箱音量由「跟随设备音量」决定；开启后跟随 Spotify App 音量。
+                    </n-text>
+                  </div>
+                </n-form-item>
                 <n-form-item label="Soloist API Key">
                   <div class="field-with-tip">
                     <n-input
@@ -159,6 +167,33 @@
                         Spotify for Developers
                       </a>
                       的「Spotify Soloist API Key」页面生成（需 Premium）。Key 仅保存在本机数据目录，不会上传。
+                    </n-text>
+                  </div>
+                </n-form-item>
+                <n-form-item label="Soloist 代理">
+                  <div class="field-with-tip">
+                    <n-space align="center" :size="8" style="width: 100%">
+                      <n-input
+                        v-model:value="form.spotify_proxy"
+                        type="password"
+                        show-password-on="click"
+                        placeholder="http://127.0.0.1:7890 或 socks5://127.0.0.1:1080"
+                        clearable
+                        style="flex: 1"
+                      />
+                      <n-button size="small" :loading="proxyTesting" @click="testProxy">测试</n-button>
+                    </n-space>
+                    <n-text v-if="proxyTestResult?.ok" type="success" class="field-tip">
+                      已连接 · 出口 IP {{ proxyTestResult.ip }} · {{ proxyTestResult.elapsed_ms }}ms（{{ proxyTestResult.via === 'proxy' ? '经代理' : '直连' }}）
+                    </n-text>
+                    <n-text v-else-if="proxyTestResult" type="error" class="field-tip">
+                      连接失败：{{ proxyTestResult.error }}
+                    </n-text>
+                    <n-text v-else depth="3" class="field-tip">
+                      用于 Soloist 下载与联网播放（支持 http / socks5 / socks5h），留空直连；「测试」按当前输入探测，无需先保存。
+                    </n-text>
+                    <n-text depth="3" class="field-tip">
+                      代理链路不提供加密，凭据仅应配置给可信内网代理；已保存口令以 ******** 脱敏展示，未修改时自动保留。
                     </n-text>
                   </div>
                 </n-form-item>
@@ -474,7 +509,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, h, onMounted, onUnmounted, reactive, ref } from 'vue'
+import { computed, h, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import {
   NSpace, NFlex, NCard, NForm, NFormItem, NSwitch, NInputNumber, NInput, NSelect, NButton, NSpin,
@@ -482,7 +517,7 @@ import {
   NDataTable, NEmpty, NTag, NRadioGroup, NRadioButton, useMessage, type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { fetchSettings, fetchStatus, saveSettings, restartProcess, checkUpdate, testNotify, type UpdateInfo } from '@/api/system'
+import { fetchSettings, fetchStatus, saveSettings, restartProcess, checkUpdate, testNotify, testSpotifyProxy, type SpotifyProxyTestResult, type UpdateInfo } from '@/api/system'
 import { fetchLoginLogs, type LoginLogItem } from '@/api/auth'
 import {
   fetchSpotifyStatus,
@@ -567,6 +602,7 @@ const form = reactive({
   resume_delay_seconds: 3,
   default_volume: 50,
   follow_device_volume: false,
+  spotify_volume_control: true,
   dlna_port: 8200,
   airplay_mode: 'airplay1' as 'airplay1' | 'airplay2',
   airplay_stream_format: 'auto' as 'auto' | 'wav' | 'mp3',
@@ -588,6 +624,7 @@ const form = reactive({
   spotify_device_name: '',
   spotify_did: '',
   spotify_api_key: '',
+  spotify_proxy: '',
 })
 
 // 目标音箱候选列表
@@ -714,9 +751,11 @@ async function load() {
     form.notify_tg_bot_token = s.notify_tg_bot_token || ''
     form.notify_tg_chat_id = s.notify_tg_chat_id || ''
     form.spotify_enabled = s.spotify_enabled ?? false
+    form.spotify_volume_control = s.spotify_volume_control ?? true
     form.spotify_device_name = s.spotify_device_name || ''
     form.spotify_did = s.spotify_did || ''
     form.spotify_api_key = s.spotify_api_key || ''
+    form.spotify_proxy = s.spotify_proxy || ''
     speakerOptions.value = Object.values(s.speakers || {})
       .filter((sp) => sp.enabled !== false)
       .map((sp) => ({
@@ -747,6 +786,8 @@ async function save() {
       payload.default_audio_id = ''
     }
     await saveSettings(payload)
+    // 保存成功后旧测试结论失效
+    invalidateProxyTest()
     Object.assign(savedAirplay, {
       mode: payload.airplay_mode, target: payload.airplay2_target_did,
       port: payload.airplay2_port, latency: payload.airplay2_output_latency_ms,
@@ -844,7 +885,47 @@ async function doCheckUpdate() {
 const spotifyStatus = ref<SpotifyStatus | null>(null)
 const spotifyLoading = ref(false)
 const spotifyActionLoading = ref(false)
+// Soloist 代理连通性测试状态
+const proxyTesting = ref(false)
+const proxyTestResult = ref<SpotifyProxyTestResult | null>(null)
+// 请求序号，确保仅最新一次测试写入结果并控制 loading
+let proxyTestSeq = 0
 let spotifyTimer: ReturnType<typeof setInterval> | undefined
+
+// 输入变更或保存后作废旧测试结论
+function invalidateProxyTest() {
+  proxyTestSeq += 1
+  proxyTestResult.value = null
+  proxyTesting.value = false
+}
+
+watch(() => form.spotify_proxy, invalidateProxyTest)
+
+async function testProxy() {
+  const proxy = form.spotify_proxy.trim()
+  const seq = ++proxyTestSeq
+  proxyTesting.value = true
+  proxyTestResult.value = null
+  // 二次校验序号与当前输入，防止超时较长的旧响应覆盖新状态
+  const isCurrent = () => seq === proxyTestSeq && form.spotify_proxy.trim() === proxy
+  try {
+    const result = await testSpotifyProxy(proxy)
+    if (isCurrent()) proxyTestResult.value = result
+  } catch (e: any) {
+    if (!isCurrent()) return
+    proxyTestResult.value = {
+      ok: false,
+      ip: null,
+      elapsed_ms: 0,
+      via: proxy ? 'proxy' : 'direct',
+      // 透传后端 400 的 detail 信息
+      error: e.response?.data?.detail || e.message || '请求失败',
+    }
+  } finally {
+    // 仅由最新请求解除 loading
+    if (seq === proxyTestSeq) proxyTesting.value = false
+  }
+}
 
 const spotifyTrackText = computed(() => {
   const t = spotifyStatus.value?.track

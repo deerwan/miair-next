@@ -32,6 +32,7 @@ export interface Settings {
   resume_delay_seconds: number
   default_volume: number
   follow_device_volume: boolean
+  spotify_volume_control: boolean
   auto_restart: boolean
   default_cover_url: string
   default_audio_id: string
@@ -47,6 +48,8 @@ export interface Settings {
   spotify_device_name: string
   spotify_did: string
   spotify_api_key: string
+  /** Soloist 代理（支持 http / socks5 / socks5h）；读取时口令脱敏，原样回传由后端还原 */
+  spotify_proxy: string
   speakers: Record<string, SpeakerSetting>
   need_use_play_music_api: string[]
   device_list?: { miotDID: string; hardware: string; name: string }[]
@@ -61,6 +64,20 @@ export async function fetchSettings(needDeviceList = false): Promise<Settings> {
 
 export async function saveSettings(payload: Partial<Settings> & { password?: string; account?: string }) {
   const { data } = await http.post('/settings', payload)
+  return data
+}
+
+export interface SpotifyProxyTestResult {
+  ok: boolean
+  ip: string | null
+  elapsed_ms: number
+  via: 'proxy' | 'direct'
+  error: string | null
+}
+
+/** 测试 Spotify 代理连通性并获取出口 IP */
+export async function testSpotifyProxy(proxy: string | null): Promise<SpotifyProxyTestResult> {
+  const { data } = await http.post('/settings/spotify/proxy-test', { proxy })
   return data
 }
 
