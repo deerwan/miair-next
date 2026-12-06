@@ -77,6 +77,7 @@ class DeviceServer:
         # 完成即可保证原子性 (无需额外锁)。迭代它们时必须先取快照, 否则
         # await 期间被回收/注销会导致 RuntimeError。
         self._media_buffers: dict[str, MediaBuffer] = {}  # buffer_id -> MediaBuffer
+        self._transcode_reservations: dict[MediaBuffer, int] = {}
         self._proxy_tokens: dict[str, tuple[str, int, str]] = {}  # token -> (buffer_id, start_byte, udn)
         self._url_to_buffer: dict[str, str] = {}  # remote_url -> buffer_id (最新的)
         self._proxy_session: aiohttp.ClientSession | None = None
@@ -694,7 +695,17 @@ class DeviceServer:
         if len(self._media_buffers) >= _MAX_BUFFERS:
             return False
         # 未知文件大小按单文件上限预留，避免多个并发下载突破总缓冲预算。
-        return self._reserved_buffer_memory() + _MAX_DOWNLOAD_SIZE <= self._max_buffer_memory
+        return self._make_buffer_room(_MAX_DOWNLOAD_SIZE)
+
+    def _make_buffer_room(self, required: int) -> bool:
+        """为下一次分配回收闲置缓冲，保留仍在下载、转码或播放的内容。"""
+        for bid, buf in list(self._media_buffers.items()):
+            if self._reserved_buffer_memory() + required <= self._max_buffer_memory:
+                return True
+            if (buf.download_complete or buf.error) and not self._buffer_is_in_use(bid):
+                log.info(f"按需回收闲置媒体缓冲: {buf.downloaded_size} bytes")
+                self._remove_buffer(bid)
+        return self._reserved_buffer_memory() + required <= self._max_buffer_memory
 
     def _reserved_buffer_memory(self) -> int:
         """已完成缓冲按实际存储量计，进行中的下载按单文件上限预留。"""
@@ -703,7 +714,7 @@ class DeviceServer:
             if buf.download_complete or buf.error
             else max(buf.downloaded_size, _MAX_DOWNLOAD_SIZE)
             for buf in self._media_buffers.values()
-        )
+        ) + sum(self._transcode_reservations.values())
 
     def _buffer_is_in_use(self, buffer_id: str) -> bool:
         """当前播放/下一首或 HTTP 代理请求持有的缓冲不能被淘汰。"""
@@ -712,6 +723,8 @@ class DeviceServer:
         buf = self._media_buffers.get(buffer_id)
         if buf is None:
             return False
+        if buf._converting:
+            return True
         source_url = buf.remote_url
         if self._url_to_buffer.get(source_url) != buffer_id:
             return False
@@ -790,19 +803,11 @@ class DeviceServer:
                 await asyncio.sleep(_BUFFER_CLEANUP_INTERVAL_SECONDS)
                 now = time.time()
 
-                # 收集当前正在播放的 URL 集合（包括 next_uri）
-                active_urls = set()
-                for renderer in list(self.renderers.values()):
-                    if renderer.current_uri:
-                        active_urls.add(renderer.current_uri)
-                    if renderer.next_uri:
-                        active_urls.add(renderer.next_uri)
-
                 # 清理过时缓冲（创建超过 120 秒且已完成下载的）
                 to_remove = []
                 for bid in list(self._media_buffers):
                     buf = self._media_buffers.get(bid)
-                    if buf is None or not buf.download_complete:
+                    if buf is None or not buf.download_complete or self._buffer_is_in_use(bid):
                         continue
                     # 跳过最近 120 秒内被代理访问过的缓冲（正在被流式传输）
                     last_access = self._buffer_last_accessed.get(bid, 0)
@@ -810,16 +815,8 @@ class DeviceServer:
                         continue
                     created = self._buffer_created_time.get(bid, 0)
                     if created > 0 and (now - created) > 120:
-                        # 检查是否是当前播放的源 URL
-                        is_active = False
-                        source_url = buf.remote_url
-                        if source_url in active_urls:
-                            # 检查这个 buffer_id 是否是该 URL 的最新缓冲
-                            if self._url_to_buffer.get(source_url) == bid:
-                                is_active = True
-                        if not is_active:
-                            to_remove.append(bid)
-                
+                        to_remove.append(bid)
+
                 for bid in to_remove:
                     self._remove_buffer(bid)
                 if to_remove:
@@ -1021,6 +1018,27 @@ class DeviceServer:
                 log.error(f"代理响应失败 ({bytes_sent}/{content_length} bytes): {e}")
             return response
 
+    def _reserve_transcode_space(self, buf: MediaBuffer, duration: float) -> int:
+        """预留输入副本和 WAV 输出，返回 FFmpeg 可用的输出上限。"""
+        original_size = buf.downloaded_size
+        # 44100 Hz 双声道 s16le；另留文件头和 -fs 跨最后一个包的空间。
+        margin = 1024 * 1024
+        wanted = self._max_buffer_memory
+        if duration > 0:
+            wanted = min(wanted, int(duration * 44100 * 4) + 2 * margin)
+        self._make_buffer_room(original_size + wanted)
+        available = self._max_buffer_memory - self._reserved_buffer_memory() - original_size
+        try:
+            disk_free = shutil.disk_usage(self._buffer_temp_dir or tempfile.gettempdir()).free
+            available = min(available, disk_free - 32 * 1024 * 1024 - original_size)
+        except OSError:
+            pass
+        allocation = min(available, wanted)
+        if allocation <= margin:
+            return 0
+        self._transcode_reservations[buf] = original_size + allocation
+        return allocation - margin
+
     async def _convert_buffer_to_wav(self, buf: MediaBuffer) -> bool:
         """将缓冲中的音频一次性转换为 WAV (PCM) 格式
         
@@ -1043,6 +1061,7 @@ class DeviceServer:
             buf._converted = True
             return True
         
+        buf._convert_event.clear()
         buf._converting = True
         input_path = None
         output_path = None
@@ -1051,35 +1070,17 @@ class DeviceServer:
             import tempfile
 
             original_size = buf.downloaded_size
-            # 写入临时输入文件（异步避免大文件写入阻塞事件循环）
+            duration = await probe_audio_duration(buf.read_range(0, _PROBE_MIN_BYTES))
+            output_limit = self._reserve_transcode_space(buf, duration)
+            if output_limit <= 0:
+                log.warning("可用缓冲空间不足，跳过 WAV 转码")
+                return False
             with tempfile.NamedTemporaryFile(
                 suffix=".input", dir=self._buffer_temp_dir, delete=False
             ) as f:
                 input_path = f.name
             await asyncio.to_thread(buf.copy_to_file, input_path)
             output_path = input_path + '.wav'
-
-            # 转码期间同时存在原缓冲、输入副本和输出文件。限制 FFmpeg 输出，
-            # 让这几份临时数据也计入缓冲预算，并保留文件系统安全余量。
-            buffered_bytes = sum(
-                candidate.downloaded_size
-                for candidate in self._media_buffers.values()
-            )
-            reserved_bytes = self._reserved_buffer_memory()
-            other_reserved = max(0, reserved_bytes - original_size)
-            storage_limit = min(
-                self._max_buffer_memory - other_reserved,
-                self._max_buffer_memory - buffered_bytes - original_size,
-            )
-            temp_root = os.path.dirname(input_path) or "."
-            try:
-                disk_limit = shutil.disk_usage(temp_root).free - 32 * 1024 * 1024
-            except OSError:
-                disk_limit = storage_limit
-            output_limit = min(storage_limit, disk_limit)
-            if output_limit <= 0:
-                log.warning("可用缓冲空间不足，跳过 WAV 转码")
-                return False
 
             ffmpeg_path = self._check_ffmpeg() or 'ffmpeg'
             cmd = [
@@ -1109,7 +1110,7 @@ class DeviceServer:
                     process.communicate(),
                     timeout=30  # WAV 转码很快，30 秒绰绰有余
                 )
-            except asyncio.TimeoutError:
+            except (asyncio.TimeoutError, asyncio.CancelledError) as exc:
                 try:
                     process.kill()
                 except Exception:
@@ -1118,6 +1119,8 @@ class DeviceServer:
                     await asyncio.wait_for(process.wait(), timeout=5)
                 except Exception:
                     pass
+                if isinstance(exc, asyncio.CancelledError):
+                    raise
                 log.error("WAV 转码超时")
                 return False
             
@@ -1191,6 +1194,7 @@ class DeviceServer:
                         os.unlink(p)
                     except OSError:
                         pass
+            self._transcode_reservations.pop(buf, None)
             buf._converting = False
             buf._convert_event.set()
 
