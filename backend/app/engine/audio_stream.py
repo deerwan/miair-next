@@ -45,7 +45,14 @@ def with_cache_buster(url: str) -> str:
     ]
     filename = parts.path.rsplit("/", 1)[-1]
     if filename in ("stream.wav", "stream.mp3"):
-        path = f"{parts.path[:-len(filename)]}r/{time.time_ns()}/{filename}"
+        segments = parts.path.split("/")
+        # Replace an existing /r/<ts>/ segment so repeated cache busting
+        # stays on the registered route.
+        if len(segments) >= 3 and segments[-3] == "r" and segments[-2].isdigit():
+            segments = segments[:-3]
+        else:
+            segments = segments[:-1]
+        path = "/".join([*segments, "r", str(time.time_ns()), filename])
         return urlunsplit(parts._replace(path=path, query=urlencode(query)))
     query.append(("_", str(time.time_ns())))
     return urlunsplit(parts._replace(query=urlencode(query)))

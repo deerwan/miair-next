@@ -94,7 +94,8 @@ def test_cache_busted_stream_url_is_routable():
         stream = AudioStreamServer("127.0.0.1", 0)
         await stream.start()
         stream.start_streaming()
-        url = with_cache_buster(stream.stream_url)
+        url = with_cache_buster(with_cache_buster(stream.stream_url))
+        assert urlsplit(url).path.count("/r/") == 1
         try:
             async with aiohttp.ClientSession() as client:
                 async with client.get(url) as response:
