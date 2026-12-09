@@ -81,6 +81,7 @@ class SettingsPayload(BaseModel):
     resume_delay_seconds: int | None = Field(default=None, ge=1, le=15)
     default_volume: int | None = Field(default=None, ge=1, le=100)
     follow_device_volume: bool | None = None
+    spotify_volume_control: bool | None = None
     auto_restart: bool | None = None
     default_cover_url: str | None = None
     default_audio_id: str | None = None
@@ -96,7 +97,13 @@ class SettingsPayload(BaseModel):
     spotify_device_name: str | None = None
     spotify_did: str | None = None
     spotify_api_key: str | None = None
+    spotify_proxy: str | None = None
     speakers: dict[str, SpeakerSettingPayload] | None = None
+
+
+class SpotifyProxyTestPayload(BaseModel):
+    """Spotify 代理连通性测试请求体。"""
+    proxy: str | None = None
 
 
 # ---- 音箱 ----
