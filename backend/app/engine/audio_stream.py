@@ -31,9 +31,22 @@ _MAX_STREAM_CLIENTS = 4
 
 
 def with_cache_buster(url: str) -> str:
-    """Append a cache-busting value while preserving the stream access token."""
+    """Add a cache-busting path segment without touching the stream token.
+
+    Some Xiaomi speaker ROMs mis-handle ``&`` in the URL passed to
+    ``play_by_music_url``, so the buster must not become a second query
+    parameter next to ``sid``.
+    """
     parts = urlsplit(url)
-    query = [(key, value) for key, value in parse_qsl(parts.query) if key != "_"]
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parts.query, keep_blank_values=True)
+        if key != "_"
+    ]
+    filename = parts.path.rsplit("/", 1)[-1]
+    if filename in ("stream.wav", "stream.mp3"):
+        path = f"{parts.path[:-len(filename)]}r/{time.time_ns()}/{filename}"
+        return urlunsplit(parts._replace(path=path, query=urlencode(query)))
     query.append(("_", str(time.time_ns())))
     return urlunsplit(parts._replace(query=urlencode(query)))
 
@@ -96,13 +109,13 @@ class AudioStreamServer:
 
     def _setup_routes(self):
         if self._audio_format == "mp3":
-            self._app.router.add_get(
-                f"/{self._route_prefix}/stream.mp3", self._handle_stream_mp3
-            )
+            ext, handler = "mp3", self._handle_stream_mp3
         else:
-            self._app.router.add_get(
-                f"/{self._route_prefix}/stream.wav", self._handle_stream_wav
-            )
+            ext, handler = "wav", self._handle_stream_wav
+        self._app.router.add_get(f"/{self._route_prefix}/stream.{ext}", handler)
+        self._app.router.add_get(
+            f"/{self._route_prefix}/r/{{bust:\\d+}}/stream.{ext}", handler
+        )
 
     @property
     def stream_url(self) -> str:
