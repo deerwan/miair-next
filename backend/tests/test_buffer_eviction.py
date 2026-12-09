@@ -3,7 +3,7 @@
 import asyncio
 from types import SimpleNamespace
 
-from app.engine.dlna.device_server import DeviceServer
+from app.engine.dlna.device_server import DeviceServer, _exact_wav_budget_duration
 from app.engine.dlna.media_buffer import MediaBuffer
 
 
@@ -130,3 +130,15 @@ def test_transcode_evicts_idle_for_input_copy_and_wav_and_reserves_headroom(monk
     assert set(server._media_buffers) == {"current", "playing", "next"}
     assert server._reserved_buffer_memory() <= server._max_buffer_memory
     assert not server._cleanup_old_buffers()
+
+
+def test_prefix_only_ogg_duration_does_not_cap_wav_output():
+    assert _exact_wav_budget_duration(b"OggS" + b"\0" * 60, 3.0) == 0.0
+
+
+def test_header_exact_durations_still_cap_wav_output():
+    flac = b"fLaC" + b"\0" * 38
+    wav = b"RIFF" + b"\0" * 4 + b"WAVE" + b"\0" * 8
+
+    assert _exact_wav_budget_duration(flac, 295.0) == 295.0
+    assert _exact_wav_budget_duration(wav, 295.0) == 295.0

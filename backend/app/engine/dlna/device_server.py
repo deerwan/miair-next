@@ -60,6 +60,19 @@ _POLL_INTERVAL_SECONDS = 5.0
 _BUFFER_CLEANUP_INTERVAL_SECONDS = 60.0
 
 
+def _exact_wav_budget_duration(prefix: bytes | bytearray, duration: float) -> float:
+    """Only header-exact durations may cap WAV output.
+
+    PyAV can infer a duration from a truncated prefix for formats such as Ogg,
+    which would otherwise impose a too-small ``-fs`` limit on the full file.
+    """
+    if len(prefix) >= 4 and prefix[:4] == b"fLaC":
+        return duration
+    if len(prefix) >= 12 and prefix[:4] == b"RIFF" and prefix[8:12] == b"WAVE":
+        return duration
+    return 0.0
+
+
 class DeviceServer:
     """DLNA HTTP 服务器"""
 
@@ -1070,7 +1083,9 @@ class DeviceServer:
             import tempfile
 
             original_size = buf.downloaded_size
-            duration = await probe_audio_duration(buf.read_range(0, _PROBE_MIN_BYTES))
+            probe_prefix = buf.read_range(0, _PROBE_MIN_BYTES)
+            duration = await probe_audio_duration(probe_prefix)
+            duration = _exact_wav_budget_duration(probe_prefix, duration)
             output_limit = self._reserve_transcode_space(buf, duration)
             if output_limit <= 0:
                 log.warning("可用缓冲空间不足，跳过 WAV 转码")
