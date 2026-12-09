@@ -92,3 +92,41 @@ def test_seek_result_is_not_added_when_capacity_fills_during_processing():
 
     assert result is None
     assert set(server._media_buffers) == {"source"}
+
+
+def test_download_admission_reclaims_idle_completed_buffer(monkeypatch):
+    monkeypatch.setattr("app.engine.dlna.device_server._MAX_DOWNLOAD_SIZE", 64)
+    server = DeviceServer("127.0.0.1", 8200)
+    server._max_buffer_memory = 200
+    active = _buffer("active", 100)
+    idle = _buffer("idle", 55)
+    server._media_buffers = {"active": active, "idle": idle}
+    server._active_proxy_buffers = {object(): "active"}
+
+    assert server._cleanup_old_buffers()
+    assert server._media_buffers == {"active": active}
+
+
+def test_transcode_evicts_idle_for_input_copy_and_wav_and_reserves_headroom(monkeypatch):
+    mib = 1024 * 1024
+    server = DeviceServer("127.0.0.1", 8200)
+    server._max_buffer_memory = 200 * mib
+    monkeypatch.setattr(
+        "app.engine.dlna.device_server.shutil.disk_usage",
+        lambda _: SimpleNamespace(free=1024 * mib),
+    )
+    # Supply logical sizes so the regression does not allocate hundreds of MiB.
+    sizes = {"current": 27, "playing": 45, "next": 12, "old": 44}
+    monkeypatch.setattr(MediaBuffer, "downloaded_size", property(lambda b: sizes[b.remote_url] * mib))
+    for name in sizes:
+        server._media_buffers[name] = _buffer(name, 0)
+        server._url_to_buffer[name] = name
+    server.renderers["other"] = SimpleNamespace(current_uri="playing", next_uri="next")
+    current = server._media_buffers["current"]
+    current._converting = True
+
+    limit = server._reserve_transcode_space(current, 295)
+    assert limit > 295 * 44100 * 4
+    assert set(server._media_buffers) == {"current", "playing", "next"}
+    assert server._reserved_buffer_memory() <= server._max_buffer_memory
+    assert not server._cleanup_old_buffers()
