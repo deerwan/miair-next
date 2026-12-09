@@ -362,8 +362,9 @@ class TestInterruptBehaviour:
             await receiver._resume_after_interrupt()
 
             assert controller.played, "应重新向音箱推流"
-            assert "sid=stream-secret" in controller.played[0]
-            assert "_=" in controller.played[0]
+            assert "/spotify/r/" in controller.played[0]
+            assert controller.played[0].endswith("?sid=stream-secret")
+            assert "&_=" not in controller.played[0]
             assert receiver._ws.sent == [], "开启自动恢复时不应暂停 Spotify"
 
         asyncio.run(scenario())
