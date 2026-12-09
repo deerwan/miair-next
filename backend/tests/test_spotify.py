@@ -1481,8 +1481,28 @@ class TestSpotifyVolumeFailureRecovery:
 
         asyncio.run(scenario())
 
-    def test_restore_idle_volume_respects_switch_off(self):
-        """关闭音量控制时停止播放不得改写硬件音量, 只清理内部状态。"""
+    def test_prepare_start_volume_switch_off_retries_after_failure(self):
+        """关闭音量控制时纠偏失败也不得标记为已初始化。"""
+        controller = _FakeController()
+        config = _FakeConfig()
+        config.spotify_volume_control = False
+        receiver = _make_receiver(controller, config)
+        receiver._pulse = _FakePulse()
+        receiver._ws = _FakeWs(fail_times=1)
+
+        async def scenario():
+            await receiver._prepare_start_volume()
+            assert receiver._start_volume_applied is False
+            assert receiver._volume_confirm_ok is False
+            await receiver._prepare_start_volume()
+            assert receiver._start_volume_applied is True
+            assert receiver._volume_confirm_ok is True
+            await receiver.stop()
+
+        asyncio.run(scenario())
+
+    def test_restore_idle_volume_honors_boost_after_switch_off(self):
+        """运行中切到关闭模式时, 此前已提升的硬件音量仍须恢复。"""
         controller = _FakeController()
         config = _FakeConfig()
         config.spotify_volume_control = False
@@ -1494,8 +1514,8 @@ class TestSpotifyVolumeFailureRecovery:
 
         async def scenario():
             await receiver._restore_idle_volume()
-            assert controller.volumes == [], f"关闭音量控制时不应改写硬件: {controller.volumes}"
-            assert receiver._volume_boosted is False, "内部状态仍应清理"
+            assert controller.volumes == [38], controller.volumes
+            assert receiver._volume_boosted is False
             await receiver.stop()
 
         asyncio.run(scenario())
@@ -1547,12 +1567,14 @@ class TestSpotifyVolumeFailureRecovery:
             assert receiver._volume_guard_task is not None, "关闭音量控制后应启动巡检任务"
             task = receiver._volume_guard_task
             # 重新开启音量控制
+            receiver._start_volume_applied = True
             receiver.config.spotify_volume_control = True
             for _ in range(100):
                 await asyncio.sleep(0.02)
                 if receiver._volume_guard_task is None:
                     break
             assert receiver._volume_guard_task is None, "重新开启后应取消巡检任务"
+            assert receiver._start_volume_applied is False, "切回开启模式应重置开播音量初始化标记"
             await asyncio.sleep(0.05)
             assert task.done(), "旧巡检任务应已结束"
             await receiver.stop()

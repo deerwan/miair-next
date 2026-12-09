@@ -19,6 +19,7 @@ _SENSITIVE_FIELDS = (
     "cookie",
     "notify_feishu_webhook",
     "spotify_api_key",
+    "spotify_proxy",
     "notify_feishu_secret",
     "notify_wxpusher_spt",
     "notify_tg_bot_token",

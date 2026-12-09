@@ -143,23 +143,42 @@ def _proxy_userinfo_password(value: str) -> str | None:
     return password if sep else None
 
 
+class ProxyIdentityChangedError(ValueError):
+    """脱敏占位符对应的代理身份已变更，不能复用已存口令。"""
+
+
+def _proxy_identity(value: str) -> tuple[str, str, str] | None:
+    """返回不含口令的代理身份 (scheme, user, hostinfo)。"""
+    parts = _split_proxy_url(value or "")
+    if parts is None:
+        return None
+    if "@" in parts.netloc:
+        userinfo, _, hostinfo = parts.netloc.rpartition("@")
+        user, _sep, _password = userinfo.partition(":")
+    else:
+        user, hostinfo = "", parts.netloc
+    return (parts.scheme.lower(), user, hostinfo.lower())
+
+
 def unmask_proxy_url(new_value: str, current_value: str) -> str:
     """将带脱敏占位符的代理 URL 还原为已存口令。
 
-    仅替换口令部分，保留新值中修改的 scheme、主机、端口与用户名；空串按直连原样返回。
+    仅在 scheme/用户名/主机端口未变时替换已存口令；代理身份变更时必须重新输入口令。
+    空串按直连原样返回。
     """
     if not new_value or MASKED_TOKEN not in new_value:
         return new_value
     parts = _split_proxy_url(new_value)
     if parts is None:
-        # 无法解析时回退为已存配置
-        return current_value
+        raise ValueError("代理地址格式非法")
     if "@" not in parts.netloc:
         return new_value
     userinfo, _, hostinfo = parts.netloc.rpartition("@")
     user, sep, _password = userinfo.partition(":")
     if not sep:
         return new_value
+    if _proxy_identity(new_value) != _proxy_identity(current_value or ""):
+        raise ProxyIdentityChangedError("代理地址已变更，请重新输入口令")
     password = _proxy_userinfo_password(current_value or "")
     restored = f"{user}:{password}@{hostinfo}" if password else f"{user}@{hostinfo}"
     rebuilt = urlunsplit(

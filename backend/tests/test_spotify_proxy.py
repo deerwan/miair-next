@@ -13,8 +13,13 @@ import pytest
 from fastapi import BackgroundTasks, HTTPException
 
 from app.api.v1.settings import save_settings_api
-from app.core.masking import MASKED_TOKEN, mask_proxy_url, unmask_proxy_url
-from app.engine.config import Config
+from app.core.masking import (
+    MASKED_TOKEN,
+    ProxyIdentityChangedError,
+    mask_proxy_url,
+    unmask_proxy_url,
+)
+from app.engine.config import _SENSITIVE_FIELDS, Config
 from app.engine.spotify import soloist as soloist_mod
 from app.engine.spotify.soloist import (
     LOCAL_NO_PROXY,
@@ -127,6 +132,18 @@ class TestProxyOpener:
         opener = build_proxy_opener("socks5h://127.0.0.1:1080")
         handler = next(h for h in opener.handlers if isinstance(h, SocksiPyHandler))
         assert handler.kw["rdns"] is True
+
+    def test_socks_proxy_ignores_environment_proxy(self, monkeypatch):
+        monkeypatch.setattr(
+            urllib.request,
+            "getproxies",
+            lambda: {"http": "http://env-proxy:3128"},
+        )
+        opener = build_proxy_opener("socks5://127.0.0.1:1080")
+        handlers = [
+            h for h in opener.handlers if isinstance(h, urllib.request.ProxyHandler)
+        ]
+        assert all("env-proxy" not in str(h.proxies) for h in handlers)
 
 
 class TestProxyEnv:
@@ -366,13 +383,11 @@ class TestMaskProxyUrl:
         assert unmask_proxy_url("http://new:9090", "http://old:8080") == "http://new:9090"
         assert unmask_proxy_url("", "http://old:8080") == "", "空串必须保持清空语义"
 
-    def test_unmask_keeps_edited_host_and_restores_password(self):
-        # 用户改了主机但没动口令 (口令框里仍是占位符) 时, 不能把主机改动丢掉
+    def test_unmask_rejects_password_reuse_when_proxy_identity_changes(self):
+        # 用户改了主机但口令仍是占位符时, 不得把旧口令发到新代理
         masked = f"http://u:{MASKED_TOKEN}@new-host:8080"
-        assert (
+        with pytest.raises(ProxyIdentityChangedError):
             unmask_proxy_url(masked, "http://u:p@old-host:7890")
-            == "http://u:p@new-host:8080"
-        )
 
     def test_unmask_drops_placeholder_when_stored_has_no_password(self):
         masked = f"http://u:{MASKED_TOKEN}@h:8080"
@@ -484,3 +499,6 @@ class TestSpotifySettingsDefaults:
 
     def test_spotify_proxy_defaults_empty(self):
         assert Config().spotify_proxy == ""
+
+    def test_spotify_proxy_is_encrypted_at_rest(self):
+        assert "spotify_proxy" in _SENSITIVE_FIELDS

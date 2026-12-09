@@ -10,6 +10,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
 from app import __version__
 from app.api.deps import get_engine_config, get_orchestrator
 from app.core.masking import (
+    ProxyIdentityChangedError,
     mask_cookie,
     mask_devices,
     mask_proxy_url,
@@ -129,7 +130,7 @@ async def save_settings_api(
             spotify_proxy = normalize_spotify_proxy(
                 unmask_proxy_url(payload.spotify_proxy, config.spotify_proxy)
             )
-        except ProxyConfigError as e:
+        except (ProxyConfigError, ProxyIdentityChangedError, ValueError) as e:
             raise HTTPException(
                 status_code=400,
                 detail=f"Spotify 代理地址无效: {e}",
@@ -238,10 +239,10 @@ async def test_spotify_proxy_api(
     """测试 Spotify 代理连通性并探测出口 IP。"""
     raw = payload.proxy if payload.proxy is not None else getattr(config, "spotify_proxy", "")
     # 还原前端回传的脱敏口令，避免使用占位符发起探测
-    raw = unmask_proxy_url(raw, getattr(config, "spotify_proxy", ""))
     try:
+        raw = unmask_proxy_url(raw, getattr(config, "spotify_proxy", ""))
         proxy = normalize_spotify_proxy(raw)
-    except ProxyConfigError as e:
+    except (ProxyConfigError, ProxyIdentityChangedError, ValueError) as e:
         raise HTTPException(
             status_code=400,
             detail=f"Spotify 代理地址无效: {e}",

@@ -135,6 +135,7 @@ def build_proxy_opener(proxy: str):
         from sockshandler import SocksiPyHandler
 
         return urllib.request.build_opener(
+            urllib.request.ProxyHandler({}),
             SocksiPyHandler(
                 socks.SOCKS5,
                 parts.hostname or "",
@@ -142,7 +143,7 @@ def build_proxy_opener(proxy: str):
                 rdns=parts.scheme == "socks5h",
                 username=unquote(parts.username) if parts.username else None,
                 password=unquote(parts.password) if parts.password else None,
-            )
+            ),
         )
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({"http": normalized, "https": normalized})

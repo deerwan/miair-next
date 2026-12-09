@@ -404,11 +404,11 @@ class SpotifyReceiver:
             await self._restore_idle_volume()
 
     async def _restore_idle_volume(self) -> None:
-        """将音箱硬件音量还原为配置的默认音量"""
-        if not self.volume_control_enabled:
-            # 音量控制关闭时由音箱侧管理音量，仅重置内部标记
-            self._volume_boosted = False
-            return
+        """将音箱硬件音量还原为配置的默认音量。
+
+        恢复义务由播放会话持有，与当前音量控制模式无关：运行中切换模式时
+        也不能丢掉此前已提升的硬件音量。
+        """
         if not self._volume_boosted:
             return
         self._volume_boosted = False
@@ -442,7 +442,7 @@ class SpotifyReceiver:
         except AttributeError:
             return True
 
-    async def _enforce_software_volume(self, reported: int | float | str | None = None) -> None:
+    async def _enforce_software_volume(self, reported: int | float | str | None = None) -> bool:
         """在禁用音量控制时强制将 Spotify 软件音量重置为 100%。"""
         app_volume = _coerce_volume(reported)
         if app_volume == 100:
@@ -451,7 +451,7 @@ class SpotifyReceiver:
             self._volume_confirm_ok = True
             self._last_correction_volume = None
             self._volume_last_warn = _VOLUME_WARN_UNSET
-            return
+            return True
         now = time.time()
         if (
             self._volume_confirm_ok
@@ -461,7 +461,7 @@ class SpotifyReceiver:
         ):
             # 仅当上次下发已确认成功时启用去重窗口
             self._volume = 100
-            return
+            return True
         self._volume_assert_at = now
         self._last_correction_volume = app_volume
         ws = self._ws
@@ -469,7 +469,7 @@ class SpotifyReceiver:
             # 未连接时标记为未确认
             self._volume = app_volume
             self._volume_confirm_ok = False
-            return
+            return False
         ok = False
         error = ""
         try:
@@ -488,7 +488,7 @@ class SpotifyReceiver:
                     f"Spotify 软件音量重置未送达 (上报音量={app_volume}, 目标=100%){detail}, "
                     f"将于下个巡检周期重试"
                 )
-            return
+            return False
         self._volume = 100
         self._volume_confirm_ok = True
         self._volume_last_warn = _VOLUME_WARN_UNSET
@@ -499,6 +499,7 @@ class SpotifyReceiver:
             )
         else:
             log.debug(f"Spotify 音量控制已关闭, 软件音量已确保 100% (发送成功={ok})")
+        return True
 
     def _start_volume_guard(self) -> None:
         """根据音量控制模式启停巡检任务。"""
@@ -519,6 +520,9 @@ class SpotifyReceiver:
         if self.volume_control_enabled:
             if running:
                 self._cancel_volume_guard()
+                # 从关闭模式切回时，下一轮开播需要重新应用默认音量。
+                self._start_volume_applied = False
+                self._volume_confirm_ok = False
                 log.info("Spotify 音量控制已开启, 停止音量巡检任务")
             return
         if self._running and not running:
@@ -591,8 +595,8 @@ class SpotifyReceiver:
         if self._start_volume_applied:
             return
         if not self.volume_control_enabled:
-            await self._enforce_software_volume()
-            self._start_volume_applied = True
+            if await self._enforce_software_volume():
+                self._start_volume_applied = True
             return
         target = int(getattr(self.config, "default_volume", 0) or 0)
         if target <= 0:
