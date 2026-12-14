@@ -53,5 +53,11 @@ body:
     id: logs
     attributes:
       label: 相关日志
-      description: Web 后台「运行日志」页或 `./manage.sh logs` 的相关片段 (注意隐去 Cookie 等敏感信息)
+      description: |
+        Web 后台「运行日志」页或 `./manage.sh logs` 的相关片段。
+
+        分享前请检查并删除敏感信息：token、sid、clientSign、userId、IP 地址、
+        带 key/token 的 URL。同一个值请统一替换为占位符（如 DEVICE_1、IP_1），
+        以便保留排查所需的关联关系；保留时间戳、级别和错误消息。
+        如果不慎分享了仍然有效的凭据，请立即在设置中重新生成。
       render: text

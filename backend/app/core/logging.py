@@ -7,6 +7,8 @@ import os
 import sys
 from logging.handlers import RotatingFileHandler
 
+from app.core.log_redaction import RedactingFilter, RedactingFormatter
+
 LOG_NAME = "miair"
 
 
@@ -74,7 +76,7 @@ def setup_logging(verbose: bool, log_file: str | None = None):
     if logger.handlers:
         return
 
-    formatter = logging.Formatter(
+    formatter = RedactingFormatter(
         "%(asctime)s [%(levelname)s] %(filename)s:%(lineno)d: %(message)s",
         datefmt="[%Y-%m-%d %H:%M:%S]",
     )
@@ -111,6 +113,14 @@ def setup_logging(verbose: bool, log_file: str | None = None):
     logger.addHandler(ring_handler)
     if file_handler:
         logger.addHandler(file_handler)
+
+    # 在消息进入任何出口之前统一脱敏: 控制台、WebSocket 实时推送、
+    # 落盘文件 (以及下载接口返回的那份文件) 共用同一批 handler, 挂一次全覆盖。
+    # miservice logger 复用这些 handler, 因此也自动受益。
+    redacting_filter = RedactingFilter()
+    for handler in (console, ring_handler, file_handler):
+        if handler is not None:
+            handler.addFilter(redacting_filter)
 
     # miservice 的登录响应码 (如 70016 风控、passToken 失效) 是排查续期失败的
     # 唯一证据, 但它默认只输出到 stderr、不进 miair.log, 导致生产环境完全

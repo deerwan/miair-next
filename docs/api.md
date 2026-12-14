@@ -109,7 +109,7 @@
 | --- | --- | --- |
 | GET | `/api/v1/status` | 服务整体状态(运行时长 / 内存 / CPU / 磁盘 / token 剩余有效期) |
 | GET | `/api/v1/logs` | 最近日志(`?limit=200`,内存环形缓冲,最多保留 500 条) |
-| GET | `/api/v1/logs/download` | 下载落盘的完整日志文件(`miair.log`) |
+| GET | `/api/v1/logs/download` | 下载落盘的日志文件(`miair.log`, 已脱敏) |
 | GET | `/api/v1/logs/level` | 查询当前日志等级 |
 | POST | `/api/v1/logs/level` | 运行时切换日志等级(`debug` / `info` / `warning` / `error`,重启后恢复) |
 | GET | `/api/v1/system/check_update` | 检查 GitHub 最新 Release 是否有新版本(`?force=true` 绕过 10 分钟缓存) |

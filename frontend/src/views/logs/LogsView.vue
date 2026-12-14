@@ -14,7 +14,7 @@
           @update:value="changeLevel"
         />
         <n-checkbox v-model:checked="autoScroll">自动滚动</n-checkbox>
-        <n-button size="small" :loading="downloading" @click="download">下载完整日志</n-button>
+        <n-button size="small" :loading="downloading" @click="download">下载日志（已脱敏）</n-button>
         <n-popconfirm @positive-click="clear">
           <template #trigger>
             <n-button size="small">清空</n-button>

@@ -229,7 +229,7 @@ async def recent_logs(limit: int = 200):
 
 @router.get("/logs/download")
 async def download_logs(config=Depends(get_engine_config)):
-    """下载落盘的完整日志文件 (miair.log)。
+    """下载落盘的日志文件 (miair.log, 写入时已脱敏)。
 
     下载当前日志文件; 每份约 500KB, 轮转后的上一份位于服务端 .1 备份中。
     """
