@@ -4,7 +4,7 @@
         {
             "title": "MiAir Next",
             "desc": "DLNA & AirPlay Receiver",
-            "icon": "images/{0}.png",
+            "icon": "images/icon_{0}.png",
             "type": "url",
             "port": "8300",
             "protocol": "http",

@@ -173,6 +173,52 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify fnOS manifest version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          MANIFEST_VERSION=$(grep -E '^version[[:space:]]*=' fnos/manifest | head -n 1 | sed -E 's/^version[[:space:]]*=[[:space:]]*//' | tr -d '\r')
+          TAG_VERSION="${TAG#v}"
+          echo "manifest version: ${MANIFEST_VERSION}, tag version: ${TAG_VERSION}"
+          if [ "${MANIFEST_VERSION}" != "${TAG_VERSION}" ]; then
+            echo "::error::fnos/manifest version (${MANIFEST_VERSION}) does not match tag (${TAG})"
+            exit 1
+          fi
+
+      - name: Install fnpack
+        run: |
+          sudo curl -fsSL "https://static2.fnnas.com/fnpack/fnpack-1.3.4-linux-amd64" -o /usr/local/bin/fnpack
+          sudo chmod +x /usr/local/bin/fnpack
+          fnpack --version || true
+
+      - name: Import fnOS developer certificate
+        env:
+          FNOS_DEV_KEY: ${{ secrets.FNOS_DEV_KEY }}
+          FNOS_DEV_CERT: ${{ secrets.FNOS_DEV_CERT }}
+        run: |
+          if [ -n "$FNOS_DEV_KEY" ] && [ -n "$FNOS_DEV_CERT" ]; then
+            mkdir -p "$RUNNER_TEMP/fnos-cert"
+            chmod 700 "$RUNNER_TEMP/fnos-cert"
+            printf '%s\n' "$FNOS_DEV_KEY" > "$RUNNER_TEMP/fnos-cert/developer.key"
+            printf '%s\n' "$FNOS_DEV_CERT" > "$RUNNER_TEMP/fnos-cert/developer.crt"
+            chmod 600 "$RUNNER_TEMP/fnos-cert/developer.key"
+            fnpack cert import -key "$RUNNER_TEMP/fnos-cert/developer.key" -crt "$RUNNER_TEMP/fnos-cert/developer.crt"
+            fnpack cert status
+            rm -rf "$RUNNER_TEMP/fnos-cert"
+            echo "FNOS_NOSIGN=" >> "$GITHUB_ENV"
+          else
+            echo "::warning::FNOS_DEV_KEY / FNOS_DEV_CERT secrets are not configured; building unsigned fnOS debug package. Do not submit it to the fnOS app store."
+            echo "FNOS_NOSIGN=--nosign" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build fnOS .fpk package
+        run: |
+          cd fnos
+          fnpack build ${FNOS_NOSIGN}
+          test -f miair-next.fpk
+
       - name: Generate release notes
         id: notes
         env:
@@ -194,6 +240,10 @@ jobs:
             echo "docker pull ${{ env.IMAGE_NAME }}:latest"
             echo '```'
             echo ""
+            echo "## fnOS 应用包"
+            echo ""
+            echo "本页附件提供已签名的 fnOS 应用包 \`miair-next.fpk\`（适用于飞牛 fnOS 应用中心手动安装/升级）。"
+            echo ""
             echo "完整安装说明见 [README](README.md)。"
             echo "EOF"
           } >> "$GITHUB_OUTPUT"
@@ -201,3 +251,4 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           body: ${{ steps.notes.outputs.NOTES }}
+          files: fnos/miair-next.fpk

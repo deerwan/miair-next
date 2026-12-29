@@ -1,10 +1,11 @@
 # 更新日志
 
-## 未发布
+## v0.11.3 — 2026-12-29
 
 ### 改进
 
 - 运行日志在写入时统一脱敏, 下载所得日志可直接用于 issue 反馈, 无需再手工隐去凭据: 凭据类值 (代理 token / Telegram Bot Token / Bearer token / URL 中的 `sid` / `clientSign` / `serviceToken` 等) 替换为 `**REDACTED**`; 小米 userId 与 IP 用稳定占位符 (`USER#n` / `IP#n`) 假名化, 保留跨日志的关联能力; 异常堆栈中的敏感串同样清洗。控制台 / WebSocket 实时推送 / 落盘文件共用同一套规则。
+- fnOS 应用包按开发者中心最新规范整理: 修正包图标与入口图标尺寸并补齐 256 尺寸, 补充 `changelog` / `checkport` / `ctl_stop` 声明, 移除未使用的共享目录声明与旧字段, 改为直接按容器名检查运行状态。
 
 ### 测试
 

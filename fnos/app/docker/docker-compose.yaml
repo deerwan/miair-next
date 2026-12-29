@@ -1,6 +1,6 @@
 services:
   miair-next:
-    image: ${DOCKER_MIRROR}mrdeer1997/miair-next:latest
+    image: ${DOCKER_MIRROR}mrdeer1997/miair-next:${TRIM_APPVER:-latest}
     container_name: miair-next
     network_mode: host
     environment:
