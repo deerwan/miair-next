@@ -2,7 +2,7 @@
 
 include $(TOPDIR)/rules.mk
 
-PKG_VERSION:=0.11.3
+PKG_VERSION:=1.1.0
 PKG_RELEASE:=1
 
 define Package/$(PKG_NAME)/conffiles
