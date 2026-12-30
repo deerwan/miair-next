@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from collections.abc import Awaitable, Callable
 
 from app.engine.auth import AuthManager
 from app.engine.config import Config, Speaker
@@ -23,6 +24,7 @@ class SpeakerController:
         self.auth = auth
         self.config = config
         self._last_volume: int = 50  # 用于 unmute 恢复
+        self.before_play_url: Callable[[str], Awaitable[None]] | None = None
         self.consecutive_login_failures: int = 0  # 实例级计数，避免多音箱共享干扰
 
     def _default_audio_id(self) -> str:
@@ -85,6 +87,8 @@ class SpeakerController:
         """
         effective_audio_id = audio_id or self._default_audio_id()
         try:
+            if self.before_play_url is not None:
+                await self.before_play_url(url)
             await self.auth.ensure_login()
             # 登录失效由 call_api 统一走三级降级链恢复并重试一次
             # (MinaHTTPClient 的 401 → onTokenExpired → retry)
@@ -101,16 +105,16 @@ class SpeakerController:
                     ),
                     label="play_by_music_url",
                 )
-                log.info(f"play_by_music_url device_id={self.device_id} ret={ret}")
+                log.info("play_by_music_url device_id=%s accepted=%s", self.device_id, ret is not None)
             else:
                 ret = await self.auth.call_api(
                     lambda: self.auth.mina_service.play_by_url(self.device_id, url),
                     label="play_by_url",
                 )
-                log.info(f"play_by_url device_id={self.device_id} ret={ret}")
+                log.info("play_by_url device_id=%s accepted=%s", self.device_id, ret is not None)
             return ret is not None
         except Exception as e:
-            log.error(f"play_url 失败: {e}")
+            log.error("play_url 失败: %s", type(e).__name__)
             return False
 
     async def search_audio_id(self, title: str, artist: str = "", fuzzy_fallback: bool = True) -> str:

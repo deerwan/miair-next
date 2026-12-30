@@ -163,6 +163,13 @@ class Config:
     spotify_api_key: str = ""
     # Spotify 代理配置（支持 http/socks5/socks5h，留空表示直连）
     spotify_proxy: str = ""
+    # 视频投放音轨提取 (DLNA)
+    dlna_video_audio_enabled: bool = False
+    dlna_video_advertise: bool = False
+    dlna_video_audio_mode: str = "mp3"
+    dlna_video_language: str = ""
+    dlna_video_max_sessions: int = 1
+    dlna_video_lan_sources: list = field(default_factory=list)
     speakers: dict = field(default_factory=dict)
 
     # 保存配置的线程锁（类级别共享）
@@ -181,6 +188,15 @@ class Config:
             self.airplay_stream_format = "auto"
         self.airplay2_port = max(1, min(65535, self.airplay2_port))
         self.airplay2_output_latency_ms = max(0, min(4000, self.airplay2_output_latency_ms))
+        if self.dlna_video_audio_mode not in (
+            "mp3", "auto", "aac_adts", "mp3_copy", "wav_file"
+        ):
+            self.dlna_video_audio_mode = "mp3"
+        self.dlna_video_max_sessions = max(1, min(4, int(self.dlna_video_max_sessions or 1)))
+        self.dlna_video_language = str(self.dlna_video_language or "").strip().lower()[:16]
+        self.dlna_video_lan_sources = self._normalize_lan_sources(
+            self.dlna_video_lan_sources
+        )
         if not self.account:
             self.account = os.getenv("MI_USER", "")
         if not self.password:
@@ -221,6 +237,42 @@ class Config:
                     " (如仍不正确, 请设置 MIAIR_HOSTNAME=<本机局域网IP>)"
                 )
             self.hostname = detected
+
+    @staticmethod
+    def _normalize_lan_sources(entries) -> list:
+        """仅保留具体 host[:port] 形式, 拒绝通配/路径/非法端口。"""
+        if not isinstance(entries, (list, tuple)):
+            return []
+        result = []
+        for raw in entries:
+            if not isinstance(raw, str):
+                continue
+            item = raw.strip().lower()
+            if not item or len(item) > 255:
+                continue
+            if any(ch in item for ch in "*?/\\@ \t\r\n"):
+                continue
+            host, port = item, None
+            if item.startswith("["):
+                end = item.find("]")
+                if end < 0:
+                    continue
+                host = item[1:end]
+                rest = item[end + 1:]
+                if rest.startswith(":") and rest[1:].isdigit():
+                    port = int(rest[1:])
+                elif rest:
+                    continue
+            elif item.count(":") == 1:
+                host, port_text = item.split(":", 1)
+                if not port_text.isdigit():
+                    continue
+                port = int(port_text)
+            if not host or (port is not None and not 1 <= port <= 65535):
+                continue
+            result.append(f"[{host}]:{port}" if item.startswith("[") and port else
+                          (f"{host}:{port}" if port else host))
+        return result
 
     @staticmethod
     def _is_ip_address(hostname: str) -> bool:

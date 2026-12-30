@@ -21,6 +21,7 @@ from app.core.masking import (
 )
 from app.engine.const import NEED_USE_PLAY_MUSIC_API
 from app.engine.const import VERSION as ENGINE_VERSION
+from app.engine.dlna.video_audio.profiles import detect_dependencies
 from app.engine.spotify.soloist import (
     ProxyConfigError,
     normalize_spotify_proxy,
@@ -84,6 +85,28 @@ async def get_settings_api(
         "spotify_api_key": mask_secret(config.spotify_api_key),
         # 仅脱敏代理 URL 中的口令，保留 scheme/host/port 以便前端编辑与回传还原
         "spotify_proxy": mask_proxy_url(config.spotify_proxy),
+        "dlna_video_audio_enabled": bool(
+            getattr(config, "dlna_video_audio_enabled", False)
+        ),
+        "dlna_video_advertise": bool(
+            getattr(config, "dlna_video_advertise", False)
+        ),
+        "dlna_video_audio_mode": getattr(config, "dlna_video_audio_mode", "mp3"),
+        "dlna_video_language": getattr(config, "dlna_video_language", ""),
+        "dlna_video_max_sessions": getattr(config, "dlna_video_max_sessions", 1),
+        "dlna_video_lan_sources": list(
+            getattr(config, "dlna_video_lan_sources", []) or []
+        ),
+    }
+    deps = detect_dependencies()
+    data["dlna_video_dependencies"] = {
+        "ready": bool(deps.get("ready")),
+        "error": deps.get("error", ""),
+        "libmp3lame": bool(deps.get("libmp3lame")),
+        "mov_demuxer": bool(deps.get("mov_demuxer")),
+        "adts_muxer": bool(deps.get("adts_muxer")),
+        "mp3_muxer": bool(deps.get("mp3_muxer")),
+        "wav_muxer": bool(deps.get("wav_muxer")),
     }
 
     speakers_info = {}
@@ -214,6 +237,18 @@ async def save_settings_api(
         )
     if spotify_proxy is not None:
         config.spotify_proxy = spotify_proxy
+    if payload.dlna_video_audio_enabled is not None:
+        config.dlna_video_audio_enabled = payload.dlna_video_audio_enabled
+    if payload.dlna_video_advertise is not None:
+        config.dlna_video_advertise = payload.dlna_video_advertise
+    if payload.dlna_video_audio_mode is not None:
+        config.dlna_video_audio_mode = payload.dlna_video_audio_mode
+    if payload.dlna_video_language is not None:
+        config.dlna_video_language = payload.dlna_video_language.strip().lower()
+    if payload.dlna_video_max_sessions is not None:
+        config.dlna_video_max_sessions = max(1, min(4, payload.dlna_video_max_sessions))
+    if payload.dlna_video_lan_sources is not None:
+        config.dlna_video_lan_sources = list(payload.dlna_video_lan_sources)
 
     if payload.speakers:
         for did, speaker_data in payload.speakers.items():

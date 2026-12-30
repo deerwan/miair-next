@@ -98,7 +98,52 @@ class SettingsPayload(BaseModel):
     spotify_did: str | None = None
     spotify_api_key: str | None = None
     spotify_proxy: str | None = None
+    dlna_video_audio_enabled: bool | None = None
+    dlna_video_advertise: bool | None = None
+    dlna_video_audio_mode: Literal[
+        "mp3", "auto", "aac_adts", "mp3_copy", "wav_file"
+    ] | None = None
+    dlna_video_language: str | None = Field(default=None, max_length=16)
+    dlna_video_max_sessions: int | None = Field(default=None, ge=1, le=4)
+    dlna_video_lan_sources: list[str] | None = Field(default=None, max_length=16)
     speakers: dict[str, SpeakerSettingPayload] | None = None
+
+    @field_validator("dlna_video_lan_sources")
+    @classmethod
+    def _validate_lan_sources(cls, v):
+        if v is None:
+            return v
+        result = []
+        for raw in v:
+            if not isinstance(raw, str):
+                raise ValueError("局域网源必须是 host[:port] 字符串")
+            item = raw.strip().lower()
+            if not item or len(item) > 255:
+                raise ValueError("局域网源格式无效")
+            if any(ch in item for ch in "*?/\\@ \t\r\n"):
+                raise ValueError("局域网源不允许通配符或路径")
+            host, port = item, None
+            if item.startswith("["):
+                end = item.find("]")
+                if end < 0:
+                    raise ValueError("IPv6 局域网源格式无效")
+                host = item[1:end]
+                rest = item[end + 1:]
+                if rest.startswith(":") and rest[1:].isdigit():
+                    port = int(rest[1:])
+                elif rest:
+                    raise ValueError("局域网源端口无效")
+            elif item.count(":") == 1:
+                host, port_text = item.split(":", 1)
+                if not port_text.isdigit():
+                    raise ValueError("局域网源端口无效")
+                port = int(port_text)
+            elif ":" in item:
+                raise ValueError("IPv6 局域网源请加方括号")
+            if not host or (port is not None and not 1 <= port <= 65535):
+                raise ValueError("局域网源端口超出范围")
+            result.append(item)
+        return result
 
 
 class SpotifyProxyTestPayload(BaseModel):

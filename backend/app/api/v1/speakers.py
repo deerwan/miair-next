@@ -7,6 +7,7 @@ from fastapi.responses import Response
 
 from app.api.deps import get_engine_config, get_orchestrator
 from app.core.masking import mask_devices
+from app.engine.dlna.video_audio.classify import safe_uri_summary
 from app.models.schemas import PlayUrlRequest, RenameRequest, VolumeRequest
 from app.services.orchestrator import Orchestrator
 from app.services.spotify_status import collect_spotify_speaker_status
@@ -41,6 +42,13 @@ async def list_speakers(orch: Orchestrator = Depends(get_orchestrator)):
         renderer = orch.get_renderer_by_did(did)
         transport_state = renderer.transport_state if renderer else "UNKNOWN"
         current_uri = renderer.current_uri if renderer else ""
+        video_status = (
+            renderer.video_audio_status()
+            if renderer is not None and hasattr(renderer, "video_audio_status")
+            else {"active": False, "phase": "", "format": "", "reason": ""}
+        )
+        if video_status.get("active") and current_uri:
+            current_uri = safe_uri_summary(current_uri)
 
         # 获取 AirPlay 状态
         airplay_active = False
@@ -62,6 +70,7 @@ async def list_speakers(orch: Orchestrator = Depends(get_orchestrator)):
             "udn": speaker.udn,
             "transport_state": transport_state,
             "current_uri": current_uri,
+            "video_audio": video_status,
             "airplay_active": airplay_active,
             "airplay_client": airplay_client,
             "spotify": collect_spotify_speaker_status(orch, did),
@@ -143,7 +152,11 @@ async def stop_speaker(
 ):
     """停止指定音箱播放"""
     controller = _get_controller(orch, did)
-    ok = await controller.stop()
+    renderer = orch.get_renderer_by_did(did)
+    if renderer is not None and renderer.is_video_media():
+        ok = await renderer.stop()
+    else:
+        ok = await controller.stop()
     return {"ok": ok}
 
 

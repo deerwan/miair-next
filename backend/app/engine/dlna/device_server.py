@@ -20,7 +20,13 @@ from app.engine.const import (
     TRANSPORT_STATE_TRANSITIONING,
     UPNP_ERROR_ACTION_FAILED,
 )
-from app.engine.dlna.eventing import EventManager, build_last_change_event, clamp_timeout
+from app.engine.dlna.eventing import (
+    EventManager,
+    build_connection_manager_event,
+    build_last_change_event,
+    build_rendering_control_event,
+    clamp_timeout,
+)
 from app.engine.dlna.duration import probe_duration as probe_audio_duration
 from app.engine.dlna.media_buffer import MediaBuffer, _MAX_DOWNLOAD_SIZE
 from app.engine.dlna.cover import (
@@ -28,10 +34,13 @@ from app.engine.dlna.cover import (
 )
 from app.engine.dlna.renderer import DLNARenderer
 from app.engine.dlna.soap_handler import (
+    get_sink_protocols,
     handle_soap_request,
     parse_soap_action,
     parse_soap_body,
 )
+from app.engine.dlna.video_audio.http_output import handle_video_audio
+from app.engine.dlna.video_audio.service import VideoAudioService
 from app.engine.dlna.templates import (
     AVTRANSPORT_SCPD,
     CONNECTION_MANAGER_SCPD,
@@ -122,6 +131,12 @@ class DeviceServer:
                 )
             except OSError as e:
                 log.warning(f"无法读取缓冲目录剩余空间，使用默认缓冲预算: {e}")
+        # 视频投放音频提取服务 (与 DeviceServer 同生命周期)
+        self.video_service: VideoAudioService | None = None
+        if config is not None:
+            self.video_service = VideoAudioService(
+                config, hostname, dlna_port
+            )
         # fire-and-forget 任务集合
         self._background_tasks: set[asyncio.Task] = set()
         self._setup_routes()
@@ -158,6 +173,10 @@ class DeviceServer:
         )
         # 媒体代理 (音箱从此拉取音频流)
         self.app.router.add_get("/media/{token}", self._handle_media_proxy)
+        # 视频投放的纯音频输出 (令牌 + 固定文件名)
+        self.app.router.add_get(
+            "/media/video-audio/{token}/{filename}", self._handle_video_audio
+        )
         # 通用默认封面 (无封面投送时，DLNA/AirPlay 触屏兜底显示)
         self.app.router.add_get("/default-cover", self._handle_default_cover)
 
@@ -187,11 +206,20 @@ class DeviceServer:
         renderer.pre_buffer_func = self.start_buffering
         renderer.abort_proxy_func = self.abort_proxy_for_renderer
         renderer.resume_proxy_func = self.resume_proxy_for_renderer
+        renderer.video_service = self.video_service
+        if renderer.speaker is not None and self.video_service is not None:
+            renderer.speaker.before_play_url = renderer.before_speaker_play
 
     async def unregister_renderer(self, udn: str):
         """注销渲染器并停止事件管理器"""
-        self.renderers.pop(udn, None)
+        renderer = self.renderers.pop(udn, None)
         em = self.event_managers.pop(udn, None)
+        if renderer is not None and self.video_service is not None:
+            try:
+                await renderer.close_video_session()
+                await self.video_service.close_renderer(udn)
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"关闭视频音频渲染器资源失败: {e}")
         if em is not None:
             try:
                 await em.stop()
@@ -875,6 +903,12 @@ class DeviceServer:
         """恢复渲染器的代理访问（播放/停止时调用）"""
         self._paused_proxy_udns.discard(udn)
 
+    async def _handle_video_audio(self, request: web.Request) -> web.StreamResponse:
+        """视频投放音频输出处理器 (令牌校验由服务完成)"""
+        if self.video_service is None:
+            return web.Response(status=404, text="Not Found")
+        return await handle_video_audio(request, self.video_service)
+
     async def _handle_default_cover(self, request: web.Request) -> web.Response:
         """通用默认封面处理器。
 
@@ -1381,7 +1415,10 @@ class DeviceServer:
         callback_url = callback.strip("<>")
         timeout = self._parse_timeout(request.headers.get("TIMEOUT", ""))
 
-        sid = await event_manager.subscribe(callback_url, timeout)
+        service_key = service if service in (
+            "AVTransport", "RenderingControl", "ConnectionManager"
+        ) else "AVTransport"
+        sid = await event_manager.subscribe(callback_url, timeout, service=service_key)
         if sid is None:
             return web.Response(status=400)
 
@@ -1412,11 +1449,26 @@ class DeviceServer:
         sub = em._subscriptions.get(sid)
         if not sub:
             return
-        # 参照 MaCast: 初始事件发送该服务的所有 observed 状态变量
-        event_xml = build_last_change_event(
-            transport_state=renderer.transport_state,
-            volume=renderer.volume,
-        )
+        # 初始事件按服务发送与查询一致的完整状态
+        if service == "ConnectionManager":
+            event_xml = build_connection_manager_event(get_sink_protocols(renderer))
+        elif service == "RenderingControl":
+            event_xml = build_rendering_control_event(renderer.volume)
+        else:
+            event_xml = build_last_change_event(
+                transport_state=renderer.transport_state,
+                volume=-1,
+                transport_status=getattr(renderer, "transport_status", "OK"),
+                duration_s=(
+                    getattr(renderer, "_track_duration", 0.0)
+                    if getattr(renderer, "_track_duration", 0.0) > 0
+                    else None
+                ),
+                actions=(
+                    renderer.get_current_transport_actions()
+                    if hasattr(renderer, "get_current_transport_actions") else ""
+                ),
+            )
         try:
             await em._send_notify(sub, event_xml)
         except Exception:
@@ -1477,6 +1529,9 @@ class DeviceServer:
             renderer = self.renderers.get(udn)
             if renderer is None or not renderer.speaker:
                 continue
+            # 视频投放使用独立状态机与结束仲裁, 不做旧轮询/自动恢复
+            if getattr(renderer, "is_video_media", lambda: False)():
+                continue
 
             # 检测控制端断开：渲染器处于终端状态（PAUSED/STOPPED）且有媒体URI
             # 1. PAUSED 振荡：音箱 STOP 但被强制保持 PAUSED 超过 30 秒
@@ -1534,6 +1589,8 @@ class DeviceServer:
         self, udn: str, renderer: DLNARenderer, status: dict
     ):
         """同步单个渲染器状态"""
+        if getattr(renderer, "is_video_media", lambda: False)():
+            return
         if status.get("idle"):
             # 设备空闲（无 info）只说明当前没有播放，不代表状态变化；
             # 直接返回，避免把 PLAYING 误判为 STOPPED 触发续播逻辑。
@@ -1722,6 +1779,16 @@ class DeviceServer:
                 log.warning("恢复任务取消超时")
             self._resume_tasks.clear()
 
+        if self.video_service is not None:
+            try:
+                for renderer in list(self.renderers.values()):
+                    try:
+                        await renderer.close_video_session()
+                    except Exception as exc:  # noqa: BLE001
+                        log.warning("关闭视频会话失败: %s", type(exc).__name__)
+                await self.video_service.shutdown()
+            except Exception as e:  # noqa: BLE001
+                log.warning(f"关闭视频音频服务失败: {e}")
         for em in list(self.event_managers.values()):
             try:
                 await em.stop()

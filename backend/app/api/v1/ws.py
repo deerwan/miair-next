@@ -8,6 +8,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from app.core.logging import ring_handler
 from app.core.security import decode_access_token
+from app.engine.dlna.video_audio.classify import safe_uri_summary
 from app.services.spotify_status import collect_spotify_speaker_status
 
 log = logging.getLogger("miair")
@@ -65,11 +66,20 @@ def _collect_status(orch) -> dict:
             artist = track.get("artist", "")
             source = "spotify"
             airplay_client = spotify_info.get("device_name", "")
+        video_status = (
+            renderer.video_audio_status()
+            if renderer is not None and hasattr(renderer, "video_audio_status")
+            else {"active": False, "phase": "", "format": "", "reason": ""}
+        )
+        current_uri = renderer.current_uri if renderer else ""
+        if video_status.get("active") and current_uri:
+            current_uri = safe_uri_summary(current_uri)
         speakers.append({
             "did": did,
             "dlna_name": controller.speaker.get_dlna_name(),
             "transport_state": renderer.transport_state if renderer else "UNKNOWN",
-            "current_uri": renderer.current_uri if renderer else "",
+            "current_uri": current_uri,
+            "video_audio": video_status,
             "airplay_active": airplay_active,
             "airplay_audio": airplay_audio,
             "now_playing": {

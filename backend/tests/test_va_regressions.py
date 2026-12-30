@@ -1,0 +1,325 @@
+"""真实 FFmpeg + 回环源站的会话生命周期回归。"""
+import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from app.engine.dlna.video_audio.models import AttemptKey, SourceSpec, VideoFault
+from app.engine.dlna.video_audio.worker import AudioWorker
+from tests.test_va_integration import NEXT_SOURCE, SOURCE, _assemble, _Runner, _shutdown
+from tests.test_va_integration import fixtures as fixtures
+from tests.test_va_worker import _drain
+
+
+def test_short_stream_before_prefill():
+    async def run():
+        worker = AudioWorker([
+            "ffmpeg", "-nostdin", "-loglevel", "error", "-f", "lavfi",
+            "-i", "sine=duration=0.1", "-c:a", "libmp3lame", "-b:a", "128k",
+            "-write_xing", "0", "-id3v2_version", "0", "-f", "mp3", "pipe:1",
+        ], output="mp3")
+        await worker.start()
+        try:
+            await worker.wait_ready()
+            data, _ = await _drain(worker)
+            assert 0 < len(data) < worker.prefill_bytes
+            assert worker.verify_successful_eof()
+            assert worker.output_bytes == len(data)
+        finally:
+            await worker.aclose()
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("ext", ["mp3", "aac", "wav"])
+def test_audio_without_suffix(fixtures, tmp_path, ext):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        try:
+            url = "http://fixture.invalid/resource?id=123"
+            ctx.origin.add_file("audio", fixtures / f"reference.{ext}")
+            ctx.transport.register(url, "audio")
+            await runner.ok("SetAVTransportURI", CurrentURI=url, CurrentURIMetaData="")
+            await runner.ok("Play", Speed=1)
+            await runner.wait("PLAYING", limit=5)
+            assert len(ctx.fake.urls) == 1 and ctx.fake.urls[0] != url
+            await runner.ok("Stop")
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["Stop", "Clear", "ReplaceNext"])
+def test_interrupt_next(fixtures, tmp_path, action):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        renderer = ctx.renderer
+        entered, release = asyncio.Event(), asyncio.Event()
+        original = ctx.fake.stop
+
+        async def hold():
+            ctx.fake.stop = original
+            entered.set()
+            await release.wait()
+            return await original()
+
+        try:
+            await renderer.set_av_transport_uri(SOURCE)
+            await renderer.set_next_av_transport_uri(NEXT_SOURCE)
+            ctx.fake.stop = hold
+            pending = asyncio.create_task(renderer.next_track())
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            if action == "Stop":
+                await renderer.stop()
+            elif action == "Clear":
+                await renderer.set_av_transport_uri("")
+            else:
+                await renderer.set_next_av_transport_uri(SOURCE)
+            release.set()
+            await pending
+            assert renderer.current_uri == ("" if action == "Clear" else SOURCE)
+            assert renderer.next_uri == {"Stop": NEXT_SOURCE, "Clear": "", "ReplaceNext": SOURCE}[action]
+            assert renderer.transport_state in ("STOPPED", "NO_MEDIA_PRESENT")
+            assert not ctx.fake.urls
+        finally:
+            release.set()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_unregister_during_probe(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        entered = asyncio.Event()
+
+        async def blocked(*args, **kwargs):
+            entered.set()
+            await asyncio.Event().wait()
+
+        try:
+            ctx.server.video_service.inspect = blocked
+            r = ctx.renderer
+            await r.set_av_transport_uri(SOURCE)
+            await r.play()
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            tasks = [r._va_probe_task, r._va_start_task]
+            await ctx.server.unregister_renderer(r.udn)
+            assert all(t.done() for t in tasks)
+            assert not ctx.fake.urls
+        finally:
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_two_encode_slots(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path, dlna_video_max_sessions=2)
+        svc = ctx.server.video_service
+        try:
+            source = SourceSpec.create(SOURCE, hint="mp4")
+            probe = await svc.inspect(source)
+            for udn in ("one", "two"):
+                await svc.prepare(AttemptKey(udn, 1, 1), source, probe)
+            with pytest.raises(VideoFault) as fault:
+                await svc.prepare(AttemptKey("three", 1, 1), source, probe)
+            assert fault.value.reason == "SERVER_BUSY"
+        finally:
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_non_seekable_source_rejects_pause(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        try:
+            url = "http://fixture.invalid/linear.mp4"
+            ctx.transport.register(url, "fast-norange")
+            await runner.ok("SetAVTransportURI", CurrentURI=url, CurrentURIMetaData="")
+            await runner.ok("Play", Speed=1)
+            await runner.wait("PLAYING")
+            assert ctx.renderer.get_current_transport_actions() == "Stop,Next"
+            assert await runner.fault("Pause") == (500, "701")
+            assert await runner.transport() == ("PLAYING", "OK")
+            await runner.ok("Stop")
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["range0", "slow", "drop", "retry", "needs_length"])
+def test_reader_lifecycle(fixtures, tmp_path, mode):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path, mode=mode, rate=0.5 if mode == "slow" else 1.0)
+        runner = _Runner(ctx)
+        try:
+            await runner.ok("SetAVTransportURI", CurrentURI=SOURCE, CurrentURIMetaData="")
+            await runner.ok("Play", Speed=1)
+            if mode in ("drop", "needs_length", "retry"):
+                await runner.wait("STOPPED", status="ERROR_OCCURRED", limit=12)
+                if mode == "retry":
+                    await asyncio.sleep(0.3)
+                    assert len(ctx.fake.requests) == 2
+                    assert ctx.fake.requests[-1]["status"] in (404, 409)
+                elif mode == "drop":
+                    assert ctx.fake.disconnect_reason == "dropped"
+                else:
+                    assert ctx.fake.disconnect_reason == "needs_length"
+            else:
+                await runner.wait("PLAYING")
+                await asyncio.sleep(1.0)
+                assert ctx.fake.requests[0]["status"] == 200
+                assert ctx.fake.first_audio_at is not None
+                await runner.ok("Stop")
+            await ctx.server.video_service.wait_idle()
+            assert ctx.server.video_service.token_count() == 0
+            assert ctx.server.video_service.active_lease_count() == 0
+            assert len(ctx.fake.commands) == 1
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_web_stop_during_dispatch(fixtures, tmp_path):
+    from app.api.v1.speakers import stop_speaker
+
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        pending = asyncio.Event()
+
+        async def delayed(url, audio_id):
+            pending.set()
+            await asyncio.Event().wait()
+
+        try:
+            ctx.fake.play_url = delayed
+            orch = SimpleNamespace(
+                speaker_manager=SimpleNamespace(get_controller=lambda did: ctx.fake),
+                get_renderer_by_did=lambda did: ctx.renderer,
+            )
+            await ctx.renderer.set_av_transport_uri(SOURCE)
+            await ctx.renderer.play()
+            await asyncio.wait_for(pending.wait(), 6)
+            assert await stop_speaker("lab-01", orch) == {"ok": True}
+            assert ctx.renderer.transport_state == "STOPPED"
+            assert ctx.server.video_service.token_count() == 0
+            assert ctx.renderer._va_start_task is None
+        finally:
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_external_play_revokes_video(fixtures, tmp_path):
+    from app.engine.speaker import SpeakerController
+
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        try:
+            await runner.ok("SetAVTransportURI", CurrentURI=SOURCE, CurrentURIMetaData="")
+            await runner.ok("Play", Speed=1)
+            await runner.wait("PLAYING")
+            # 复用生产控制器入口，云调用替换为本地桩。
+            auth = SimpleNamespace(ensure_login=AsyncMock(), call_api=AsyncMock(return_value=True))
+            controller = SpeakerController(ctx.fake.speaker, auth)
+            controller.before_play_url = ctx.fake.before_play_url
+            assert await controller.play_url("http://fixture.invalid/takeover.mp3")
+            assert not ctx.renderer.is_video_media()
+            assert ctx.server.video_service.token_count() == 0
+            assert len(ctx.fake.commands) == 1
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_failed_seek_preserves_position_and_invalid_soap_keeps_queue(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        try:
+            await runner.ok("SetAVTransportURI", CurrentURI=SOURCE, CurrentURIMetaData="")
+            await runner.ok("SetNextAVTransportURI", NextURI=NEXT_SOURCE, NextURIMetaData="")
+            await runner.ok("Play", Speed=1)
+            await runner.wait("PLAYING")
+            assert await runner.fault("SetAVTransportURI") == (500, "402")
+            assert await runner.fault("SetNextAVTransportURI") == (500, "402")
+            assert ctx.renderer.current_uri == SOURCE and ctx.renderer.next_uri == NEXT_SOURCE
+            assert await runner.fault("Seek", Unit="TRACK_NR", Target="1") == (500, "710")
+            ctx.server.video_service.prepare = AsyncMock(side_effect=VideoFault("ENCODE_FAILED"))
+            await runner.ok("Seek", Unit="REL_TIME", Target="00:00:09")
+            await runner.wait("STOPPED", status="ERROR_OCCURRED")
+            assert ctx.renderer._get_elapsed_time() < 9
+            assert ctx.server.video_service.token_count() == 0
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_repeat_one_uses_new_stream(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        try:
+            r = ctx.renderer
+            r.play_mode = "REPEAT_ONE"
+            await r.set_av_transport_uri(SOURCE)
+            await asyncio.wait_for(r._va_probe_ready.wait(), timeout=6)
+            await r.seek("REL_TIME", "00:00:11")
+            await r.play()
+            await runner.wait("PLAYING")
+            async def wait_for_repeat():
+                while len(ctx.fake.urls) < 2:
+                    await asyncio.sleep(0.1)
+            await asyncio.wait_for(wait_for_repeat(), timeout=12)
+            await runner.wait("PLAYING")
+            assert ctx.fake.urls[0] != ctx.fake.urls[1]
+            assert r._get_elapsed_time() < 5
+            await r.stop()
+            assert ctx.server.video_service.token_count() == 0
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_audio_video_audio_queue(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        try:
+            r = ctx.renderer
+            # 普通音频只验证原有派发路径，视频走完整回环网关、转码和解码。
+            url = "http://fixture.invalid/track.mp3"
+            dispatch = ctx.fake.play_url
+            audio_commands = []
+
+            async def play_url(target, audio_id):
+                if target == url:
+                    audio_commands.append(target)
+                    return True
+                return await dispatch(target, audio_id)
+
+            ctx.fake.play_url = play_url
+            r.pre_buffer_func = r.probe_duration_func = r.proxy_url_func = None
+            await r.set_av_transport_uri(url)
+            assert await r.play()
+            await r.set_next_av_transport_uri(SOURCE)
+            await r.next_track()
+            await runner.wait("PLAYING")
+            assert r.is_video_media() and len(ctx.fake.urls) == 1
+            await r.set_next_av_transport_uri(url)
+            await r.next_track()
+            assert not r.is_video_media() and r.current_uri == url
+            assert audio_commands == [url, url]
+            assert ctx.server.video_service.token_count() == 0
+            await r.stop()
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())

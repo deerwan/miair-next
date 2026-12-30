@@ -34,6 +34,20 @@
                 <n-alert v-if="dlnaPortHint" type="warning" :show-icon="true" style="margin: -12px 0 8px">
                   {{ dlnaPortHint }}
                 </n-alert>
+                <n-form-item label="视频投放时仅播放音频">
+                  <div class="field-with-tip">
+                    <n-switch
+                      v-model:value="form.dlna_video_audio_enabled"
+                      :disabled="!videoAudioDeps.ready && !form.dlna_video_audio_enabled"
+                    />
+                    <n-text depth="3" class="field-tip">
+                      从视频中提取声音并在音箱播放。需要服务器能读取含音轨的媒体地址。混合音视频会消耗视频流量。保存后当前投放会因服务重启中断。
+                    </n-text>
+                    <n-text v-if="!videoAudioDeps.ready" type="warning" class="field-tip">
+                      当前环境缺少运行依赖{{ videoAudioDeps.error ? `：${videoAudioDeps.error}` : '' }}，开启前请先修复 FFmpeg。
+                    </n-text>
+                  </div>
+                </n-form-item>
                 <n-form-item label="AirPlay">
                   <div class="airplay-settings">
                     <div class="airplay-toggle">
@@ -604,6 +618,7 @@ const form = reactive({
   follow_device_volume: false,
   spotify_volume_control: true,
   dlna_port: 8200,
+  dlna_video_audio_enabled: false,
   airplay_mode: 'airplay1' as 'airplay1' | 'airplay2',
   airplay_stream_format: 'auto' as 'auto' | 'wav' | 'mp3',
   airplay2_target_did: '',
@@ -629,6 +644,9 @@ const form = reactive({
 
 // 目标音箱候选列表
 const speakerOptions = ref<SelectOption[]>([])
+
+// 视频投放音频提取依赖状态
+const videoAudioDeps = reactive({ ready: false, error: '' })
 
 // 仅在 DLNA 使用默认端口 8200 时, 提示可能被 fnOS 自带 DLNA 占用
 const dlnaPortHint = computed(() => {
@@ -720,6 +738,9 @@ async function load() {
     form.default_volume = s.default_volume
     form.follow_device_volume = s.follow_device_volume
     form.dlna_port = s.dlna_port
+    form.dlna_video_audio_enabled = s.dlna_video_audio_enabled ?? false
+    videoAudioDeps.ready = s.dlna_video_dependencies?.ready ?? false
+    videoAudioDeps.error = s.dlna_video_dependencies?.error || ''
     form.airplay_mode = s.airplay_mode || 'airplay1'
     form.airplay_stream_format = s.airplay_stream_format || 'auto'
     form.airplay2_target_did = s.airplay2_target_did || ''
@@ -792,7 +813,11 @@ async function save() {
       mode: payload.airplay_mode, target: payload.airplay2_target_did,
       port: payload.airplay2_port, latency: payload.airplay2_output_latency_ms,
     })
-    message.success(tab.value === 'service' ? '已保存，服务正在热重启。' : '已保存, 服务正在热重启')
+    message.success(tab.value === 'service'
+      ? (payload.dlna_video_audio_enabled
+        ? '已保存，服务正在热重启；当前投放会因服务重启中断。'
+        : '已保存，服务正在热重启。')
+      : '已保存, 服务正在热重启')
   } catch (e: any) {
     message.error(e.response?.data?.detail || (tab.value === 'service' ? '保存设置失败。' : '保存失败'))
   } finally {

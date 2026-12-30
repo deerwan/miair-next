@@ -690,7 +690,10 @@ class AudioStreamServer:
         ffmpeg_cmd = [
             ffmpeg_bin,
             "-loglevel", "error",
-            "-fflags", "+nobuffer+flush_packets",
+            # PCM 格式已知，避免启动探测吞掉整段短音频。
+            "-fflags", "+flush_packets",
+            "-probesize", "32",
+            "-analyzeduration", "1",
             "-flags", "low_delay",
             "-f", "s16le",
             "-ar", str(self._sample_rate),

@@ -117,8 +117,16 @@ def test_probe_duration_async_wrapper():
 
 def test_probe_truncates_large_input():
     """超大输入仅取头部探测, 不报错"""
-    big = _make_wav(6000.0) + b"\x00" * (3 * 1024 * 1024)
-    assert probe_duration_sync(big) > 0
+    from unittest.mock import patch
+
+    from app.engine.dlna import duration
+
+    # 只需超过截断阈值，不必构造 100 分钟的 PCM 及其多份拷贝。
+    big = _make_wav(20.0)
+    assert len(big) > duration._PROBE_MAX_BYTES
+    with patch.object(duration, "_probe_with_av", wraps=duration._probe_with_av) as probe:
+        assert probe_duration_sync(big) > 0
+        assert len(probe.call_args.args[0]) == duration._PROBE_MAX_BYTES
 
 
 # ---------- renderer: 嗅探回填 ----------
