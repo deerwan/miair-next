@@ -94,7 +94,6 @@ async def _serve_file(request: web.Request, lease) -> web.StreamResponse:
         )
     if not lease.claim_reader():
         return web.Response(status=503, text="Busy")
-    ok = False
     try:
         if parsed is None:
             start, end = 0, size - 1
@@ -121,26 +120,22 @@ async def _serve_file(request: web.Request, lease) -> web.StreamResponse:
                     _read_file_chunk, lease.file_path, pos, min(65536, remaining)
                 )
                 if not chunk:
-                    break
+                    raise OSError("incomplete audio file")
                 await asyncio.wait_for(response.write(chunk), timeout=WRITE_TIMEOUT_S)
                 lease.note_body_written(len(chunk))
                 pos += len(chunk)
                 remaining -= len(chunk)
             if remaining == 0:
                 await response.write_eof()
-                ok = True
-        except (asyncio.CancelledError, asyncio.TimeoutError, ConnectionError):
-            ok = False
+                lease.note_file_range(start, end + 1)
+        except (asyncio.TimeoutError, ConnectionError):
+            # 探测连接可能被主动断开，后续 Range 仍可补齐此次未完成的区间。
+            response.force_close()
         except Exception:  # noqa: BLE001
-            ok = False
-        lease.note_http_finished(ok)
-        return response
-    except asyncio.CancelledError:
-        lease.note_http_finished(False)
-        raise
-    finally:
-        if not lease.http_finished:
             lease.note_http_finished(False)
+            response.force_close()
+        return response
+    finally:
         lease.release_reader()
         cb = lease.on_reader_closed
         if cb is not None and not lease.closed:

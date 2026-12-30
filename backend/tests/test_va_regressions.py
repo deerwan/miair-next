@@ -4,7 +4,9 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import ClientSession
 
+from app.engine.dlna import renderer as renderer_module
 from app.engine.dlna.video_audio import service as video_service
 from app.engine.dlna.video_audio.models import AttemptKey, SourceSpec, VideoFault
 from app.engine.dlna.video_audio.worker import AudioWorker, WorkerError
@@ -294,6 +296,101 @@ def test_failed_prepare_holds_slot_until_worker_cleanup(fixtures, tmp_path, monk
             assert not svc._encode_sem.locked()
         finally:
             release.set()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("action", ["Stop", "Pause"])
+def test_shutdown_waits_for_cancelled_preparation(fixtures, tmp_path, monkeypatch, action):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        svc = ctx.server.video_service
+        r = ctx.renderer
+        ready, closing, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original_close = AudioWorker.aclose
+        exited = []
+
+        async def hold_ready(worker, timeout):
+            ready.set()
+            await asyncio.Event().wait()
+
+        async def slow_close(worker):
+            closing.set()
+            await release.wait()
+            await original_close(worker)
+            exited.append(worker._proc.returncode)
+
+        monkeypatch.setattr(AudioWorker, "wait_ready", hold_ready)
+        monkeypatch.setattr(AudioWorker, "aclose", slow_close)
+        try:
+            await r.set_av_transport_uri(SOURCE)
+            assert await r.play()
+            await asyncio.wait_for(ready.wait(), 6)
+            if action == "Stop":
+                assert await r.stop()
+                await asyncio.wait_for(closing.wait(), 2)
+                assert r._va_start_task is None
+                await r.close_video_session()
+                shutdown = asyncio.create_task(svc.shutdown())
+                done, _ = await asyncio.wait([shutdown], timeout=0.1)
+                assert svc._encode_sem.locked()
+                release.set()
+                await asyncio.wait_for(shutdown, 6)
+                assert not done
+            else:
+                # 尚未下发时 Pause 无须等待设备，在取消任务进入 finally 前直接关闭。
+                assert await r.pause()
+                assert r._va_start_task is None
+                await r.close_video_session()
+                asyncio.get_running_loop().call_later(0.1, release.set)
+                await svc.shutdown()
+            assert len(exited) == 1 and exited[0] is not None
+            assert not svc._encode_sem.locked()
+        finally:
+            release.set()
+            await _shutdown(ctx)
+    asyncio.run(asyncio.wait_for(run(), 15))
+
+
+@pytest.mark.parametrize("finish", [True, False])
+def test_wav_probe_does_not_finish_track(fixtures, tmp_path, monkeypatch, finish):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path, mode="accepted_no_get",
+                              dlna_video_audio_mode="wav_file")
+        runner = _Runner(ctx)
+        r = ctx.renderer
+        try:
+            await r.set_av_transport_uri(SOURCE)
+            assert await r.play()
+            await asyncio.wait_for(r._va_start_task, 6)
+            lease = r._va_lease
+            ctx.fake.status_override = 0
+            if not finish:
+                # 缩短测试时钟，但让空闲音箱有足够的轮询次数触发旧版误判。
+                r._va_duration = 0.8
+                monkeypatch.setattr(renderer_module, "_VA_FILE_GRACE_S", 0.2, raising=False)
+            async with ClientSession() as session:
+                url = ctx.fake.urls[-1]
+                async with session.get(url, headers={"Range": "bytes=0-0"}) as response:
+                    assert response.status == 206 and await response.read() == b"R"
+                await runner.wait("PLAYING", limit=2)
+                if finish:
+                    await asyncio.sleep(0.6)
+                    assert r._va_phase == "STREAMING" and not lease.closed
+                    async with session.get(url, headers={"Range": "bytes=1-"}) as response:
+                        assert response.status == 206
+                        assert len(await response.read()) == lease.file_size - 1
+                    await runner.wait("STOPPED", limit=3)
+                    assert lease.http_finished and lease.http_ok
+                else:
+                    await runner.wait("STOPPED", status="ERROR_OCCURRED", limit=3)
+                    assert r.video_audio_status()["reason"] == "PULL_TIMEOUT"
+                    assert not lease.http_finished
+                assert lease.closed
+                async with session.get(url) as response:
+                    assert response.status == 404
+        finally:
+            runner.close()
             await _shutdown(ctx)
     asyncio.run(run())
 

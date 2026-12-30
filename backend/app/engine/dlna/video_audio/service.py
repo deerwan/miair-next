@@ -10,6 +10,7 @@ import secrets
 import shutil
 import tempfile
 import time
+from bisect import bisect_left
 from dataclasses import replace
 
 from .classify import sniff_body_kind, is_iso_bmff
@@ -110,6 +111,7 @@ class StreamLease:
         self.bytes_written = 0
         self.reader_claimed = False
         self.file_readers = 0
+        self._file_ranges: list[tuple[int, int]] = []
         self._slot_acquired = True
         self.on_first_body = None
         self.on_eof = None
@@ -134,8 +136,25 @@ class StreamLease:
     def release_reader(self) -> None:
         if self.plan.delivery == "complete_file":
             self.file_readers = max(0, self.file_readers - 1)
+            if not self.closed and not self.file_readers and self._file_ranges == [(0, self.file_size)]:
+                self.note_http_finished(True)
         else:
             self.reader_claimed = False
+
+    def note_file_range(self, start: int, stop: int) -> None:
+        """合并成功写完的半开区间 [start, stop)，重复下载不能填补空洞。"""
+        if self.closed or self.http_finished:
+            return
+        ranges = self._file_ranges
+        left = bisect_left(ranges, (start, stop))
+        if left and ranges[left - 1][1] >= start:
+            left -= 1
+        right = left
+        while right < len(ranges) and ranges[right][0] <= stop:
+            start = min(start, ranges[right][0])
+            stop = max(stop, ranges[right][1])
+            right += 1
+        ranges[left:right] = [(start, stop)]
 
     def note_body_written(self, count: int) -> None:
         if count <= 0:
@@ -559,23 +578,28 @@ class VideoAudioService:
         except Exception:  # noqa: BLE001
             raise VideoFault("ENCODE_FAILED") from None
         finally:
-            try:
-                if worker is not None:
-                    # 清理期间收到 Stop 等取消请求时，也要回收 FFmpeg 子进程。
-                    closing = asyncio.create_task(worker.aclose())
-                    try:
-                        await asyncio.shield(closing)
-                    except asyncio.CancelledError:
-                        await closing
-                        raise
-            finally:
-                # 启动失败也要等转码进程退出后才能让下一次尝试占用名额。
-                if got_slot:
-                    self._release_encode_slot()
-                if ticket_id:
-                    gateway.close_ticket(ticket_id, "prepare_failed")
-                if workdir:
-                    shutil.rmtree(workdir, ignore_errors=True)
+            if got_slot:
+                # Stop 会清空渲染器的启动任务句柄，服务仍需等待整个回收过程。
+                closing = asyncio.create_task(
+                    self._cleanup_preparation(worker, gateway, ticket_id, workdir)
+                )
+                self.track_cleanup(closing)
+                try:
+                    await asyncio.shield(closing)
+                except asyncio.CancelledError:
+                    await asyncio.shield(closing)
+                    raise
+
+    async def _cleanup_preparation(self, worker, gateway, ticket_id, workdir) -> None:
+        try:
+            if worker is not None:
+                await worker.aclose()
+        finally:
+            self._release_encode_slot()
+            if ticket_id:
+                gateway.close_ticket(ticket_id, "prepare_failed")
+            if workdir:
+                shutil.rmtree(workdir, ignore_errors=True)
 
     async def _watch_worker(self, lease: StreamLease) -> None:
         try:
@@ -592,6 +616,11 @@ class VideoAudioService:
         self._watch_tasks.add(task)
         task.add_done_callback(self._watch_tasks.discard)
         return task
+
+    def track_cleanup(self, task: asyncio.Task) -> None:
+        """保留已取消的启动任务及其清理任务，直到进程退出、资源释放。"""
+        self._cleanup_tasks.add(task)
+        task.add_done_callback(self._cleanup_tasks.discard)
 
     # ---- 令牌发布与撤销 ----
 
@@ -636,9 +665,7 @@ class VideoAudioService:
         if lease in self._leases:
             self._leases.discard(lease)
             self._active_streams = max(0, self._active_streams - 1)
-        task = self._spawn(self._cleanup_lease(lease, reason))
-        self._cleanup_tasks.add(task)
-        task.add_done_callback(self._cleanup_tasks.discard)
+        self.track_cleanup(self._spawn(self._cleanup_lease(lease, reason)))
 
     async def _cleanup_lease(self, lease: StreamLease, reason: str) -> None:
         if lease._cleanup_done:
@@ -681,7 +708,7 @@ class VideoAudioService:
         while True:
             pending = [t for t in self._cleanup_tasks if not t.done()]
             if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
+                await asyncio.gather(*(asyncio.shield(t) for t in pending), return_exceptions=True)
             if not self._cleanup_tasks or all(t.done() for t in self._cleanup_tasks):
                 break
 

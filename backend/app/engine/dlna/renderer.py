@@ -46,6 +46,7 @@ _UNKNOWN_DURATION_PLAY_LIMIT = 7200.0
 _VA_DRAIN_POLL_S = 0.2
 _VA_END_GRACE_S = 0.35
 _VA_DRAIN_TIMEOUT_S = 30.0
+_VA_FILE_GRACE_S = 10.0
 _VA_IDLE_CONFIRM_POLLS = 2
 
 
@@ -202,6 +203,9 @@ class DLNARenderer:
         task = getattr(self, attr, None)
         if task is not None and not task.done() and task is not asyncio.current_task():
             task.cancel()
+            if attr == "_va_start_task" and self.video_service is not None:
+                # 取消要等事件循环再次调度才生效，关闭服务可能先于 prepare 的 finally。
+                self.video_service.track_cleanup(task)
         setattr(self, attr, None)
 
     def _va_drop_lease(self, reason: str) -> None:
@@ -682,6 +686,8 @@ class DLNARenderer:
         self.transport_status = TRANSPORT_STATUS_OK
         anchor = lease.first_body_at or time.monotonic()
         self._va_clock.commit(lease.plan.offset_s, now=anchor)
+        if lease.plan.delivery == "complete_file" and not lease.http_finished:
+            self._va_arm_pull_timer(lease.key.generation, lease, complete_file=True)
         self._accumulated_time = lease.plan.offset_s
         self._play_start_time = time.time()
         elapsed_ms = int(max(0.0, anchor - lease.created_at) * 1000)
@@ -691,18 +697,26 @@ class DLNARenderer:
         )
         return True
 
-    def _va_arm_pull_timer(self, gen: int, lease) -> None:
+    def _va_arm_pull_timer(self, gen: int, lease, *, complete_file: bool = False) -> None:
         self._va_cancel_task("_va_pull_timer")
+        timeout = 8.0
+        if complete_file:
+            # 首个 Range 可能只探测文件头。按剩余时长设定一次期限，重读不能续期。
+            remaining = self._va_duration - lease.plan.offset_s
+            if self._va_duration <= 0:
+                remaining = _VA_DRAIN_TIMEOUT_S
+            timeout = min(max(0.0, remaining), _UNKNOWN_DURATION_PLAY_LIMIT) + _VA_FILE_GRACE_S
 
         async def _timer():
             try:
-                await asyncio.sleep(8.0)
+                await asyncio.sleep(timeout)
             except asyncio.CancelledError:
                 return
             async with self._lock:
                 if not self._va_is_current(gen) or self._va_lease is not lease:
                     return
-                if lease.first_body_written:
+                received = lease.http_finished if complete_file else lease.first_body_written
+                if received:
                     return
             await self._va_fail(gen, VideoFault(PULL_TIMEOUT))
 
@@ -750,6 +764,8 @@ class DLNARenderer:
             if not self._va_is_current(lease.key.generation):
                 return
             if lease.http_ok:
+                if lease.file_readers:
+                    return
                 if self._va_phase == "STREAMING":
                     self._va_phase = "DRAINING"
                     phase_draining = True
@@ -783,6 +799,8 @@ class DLNARenderer:
                 failed = False
         if failed:
             await self._va_fail(lease.key.generation, VideoFault("ENCODE_FAILED"))
+        elif lease.plan.delivery == "complete_file" and lease.http_finished:
+            await self._va_check_finish(lease)
 
     async def _va_check_finish(self, lease) -> None:
         failed = False
@@ -795,7 +813,7 @@ class DLNARenderer:
                 return
             if not (lease.http_ok and lease.worker_ok):
                 failed = True
-            elif not lease.command_accepted or self._va_phase == "WAIT_PULL":
+            elif lease.file_readers or not lease.command_accepted or self._va_phase == "WAIT_PULL":
                 return
             else:
                 if self._va_phase == "STREAMING":
@@ -824,6 +842,12 @@ class DLNARenderer:
                     return
                 if not self._va_is_current(gen):
                     return
+                if lease.file_readers:
+                    idle_polls = 0
+                    if loop.time() - started > timeout:
+                        await self._va_fail(gen, VideoFault(PULL_TIMEOUT))
+                        return
+                    continue
                 pos = self._va_clock.position(duration=dur or None)
                 status = None
                 if self.speaker:
@@ -832,6 +856,8 @@ class DLNARenderer:
                         status = info.get("status") if isinstance(info, dict) else None
                     except Exception:  # noqa: BLE001
                         status = None
+                if lease.file_readers:
+                    continue
                 if status == 0:
                     idle_polls += 1
                     if idle_polls >= _VA_IDLE_CONFIRM_POLLS:
@@ -859,6 +885,9 @@ class DLNARenderer:
             if not self._va_is_current(gen):
                 return
             if not (lease.http_finished and lease.worker_eof and lease.http_ok and lease.worker_ok):
+                return
+            if lease.file_readers:
+                # 查询设备状态期间可能又有 Range 到达，等最后一个 reader 退出后重试。
                 return
             self._va_generation += 1
             self._va_cancel_task("_va_pull_timer")

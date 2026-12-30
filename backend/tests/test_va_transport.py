@@ -206,6 +206,35 @@ class TestCompleteFile:
             file_path=path, size=len(WAV), mime="audio/wav", ext=".wav", output="wav_file",
         )
 
+    def test_ranges_complete_only_after_last_gap_and_reader(self, tmp_path):
+        lease = self._wav_lease(tmp_path)
+        finished = []
+        lease.on_http_finished = lambda item: finished.append((item.http_ok, item.file_readers))
+
+        async def fn(session, base):
+            async def read(start, stop):
+                headers = {"Range": f"bytes={start}-{stop - 1}"}
+                async with session.get(base, headers=headers) as resp:
+                    assert resp.status == 206
+                    assert await resp.read() == WAV[start:stop]
+
+            await read(0, 1)
+            assert not lease.http_finished
+            await read(101, len(WAV))
+            await read(200, len(WAV))
+            await read(0, 100)
+            assert lease.bytes_written > len(WAV)
+            assert not finished and not lease.http_finished
+            assert lease.claim_reader()
+            await read(98, 104)
+            assert not finished and not lease.http_finished
+            lease.release_reader()
+            assert finished == [(True, 0)]
+            await read(0, 1)
+            assert finished == [(True, 0)]
+
+        asyncio.run(_serve(lease, fn))
+
     def test_unsatisfiable_range_leaves_lease_readable(self, tmp_path):
         lease = self._wav_lease(tmp_path)
         callbacks = []
