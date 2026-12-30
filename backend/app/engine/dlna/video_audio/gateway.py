@@ -106,7 +106,7 @@ class SourcePolicy:
         for allowed_host, allowed_port in self.lan_sources:
             if host_l != allowed_host:
                 continue
-            if allowed_port is None or port is None or allowed_port == port:
+            if allowed_port is None or allowed_port == port:
                 return True
         return False
 
@@ -180,8 +180,8 @@ class VideoResolver(AbstractResolver):
 
 async def validate_host_resolved(policy: SourcePolicy, url: str) -> None:
     """DNS 解析全部结果并按策略校验 (在线程池执行 getaddrinfo)。"""
-    _scheme, host, port, _path = policy.check_structure(url)
-    url_port = port or (443 if url.lower().startswith("https://") else 80)
+    scheme, host, port, _path = policy.check_structure(url)
+    url_port = port if port is not None else (443 if scheme == "https" else 80)
     try:
         infos = await asyncio.to_thread(
             socket.getaddrinfo, host, url_port, 0, socket.SOCK_STREAM, socket.IPPROTO_TCP
@@ -192,7 +192,7 @@ async def validate_host_resolved(policy: SourcePolicy, url: str) -> None:
         raise VideoFault(UPSTREAM_ERROR)
     for info in infos:
         address = info[4][0]
-        if policy.ip_blocked(address, host, port):
+        if policy.ip_blocked(address, host, url_port):
             raise VideoFault(SOURCE_FORBIDDEN)
 
 
@@ -213,7 +213,7 @@ def _strong_etag(value: str | None) -> str | None:
     value = value.strip()
     if value.startswith("W/"):
         return None
-    return value[:128]
+    return value
 
 
 def _parse_total_from_content_range(value: str | None) -> int | None:

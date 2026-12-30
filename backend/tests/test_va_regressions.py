@@ -5,8 +5,9 @@ from unittest.mock import AsyncMock
 
 import pytest
 
+from app.engine.dlna.video_audio import service as video_service
 from app.engine.dlna.video_audio.models import AttemptKey, SourceSpec, VideoFault
-from app.engine.dlna.video_audio.worker import AudioWorker
+from app.engine.dlna.video_audio.worker import AudioWorker, WorkerError
 from tests.test_va_integration import NEXT_SOURCE, SOURCE, _assemble, _Runner, _shutdown
 from tests.test_va_integration import fixtures as fixtures
 from tests.test_va_worker import _drain
@@ -71,14 +72,15 @@ def test_interrupt_next(fixtures, tmp_path, action):
             ctx.fake.stop = hold
             pending = asyncio.create_task(renderer.next_track())
             await asyncio.wait_for(entered.wait(), timeout=2)
+            # 新操作先使旧代次失效，设备锁在下一次让出事件循环时释放。
+            asyncio.get_running_loop().call_soon(release.set)
             if action == "Stop":
-                await renderer.stop()
+                assert await renderer.stop()
             elif action == "Clear":
                 await renderer.set_av_transport_uri("")
             else:
                 await renderer.set_next_av_transport_uri(SOURCE)
-            release.set()
-            await pending
+            await asyncio.wait_for(pending, 3)
             assert renderer.current_uri == ("" if action == "Clear" else SOURCE)
             assert renderer.next_uri == {"Stop": NEXT_SOURCE, "Clear": "", "ReplaceNext": SOURCE}[action]
             assert renderer.transport_state in ("STOPPED", "NO_MEDIA_PRESENT")
@@ -180,6 +182,118 @@ def test_reader_lifecycle(fixtures, tmp_path, mode):
             assert len(ctx.fake.commands) == 1
         finally:
             runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_web_stop_after_loading_video_without_play(fixtures, tmp_path):
+    from app.api.v1.speakers import stop_speaker
+
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        try:
+            orch = SimpleNamespace(
+                speaker_manager=SimpleNamespace(get_controller=lambda did: ctx.fake),
+                get_renderer_by_did=lambda did: ctx.renderer,
+            )
+            ctx.fake.stop = AsyncMock(side_effect=[False, True])
+            await ctx.renderer.set_av_transport_uri(SOURCE)
+            assert not ctx.fake.commands
+            assert await stop_speaker("lab-01", orch) == {"ok": False}
+            assert await stop_speaker("lab-01", orch) == {"ok": True}
+            assert ctx.fake.stop.await_count == 2
+        finally:
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+def test_pause_disconnect_before_device_reply(fixtures, tmp_path):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        runner = _Runner(ctx)
+        r = ctx.renderer
+        try:
+            await r.set_av_transport_uri(SOURCE)
+            assert await r.play()
+            await runner.wait("PLAYING")
+            lease = r._va_lease
+
+            async def pause():
+                # 设备先关闭 GET 连接，再返回 Pause 成功。
+                lease.note_http_finished(False)
+                await r._va_after_http(lease)
+                return True
+
+            ctx.fake.pause = pause
+            assert await r.pause()
+            assert lease.closed
+            assert r.transport_state == "PAUSED_PLAYBACK" and r.transport_status == "OK"
+        finally:
+            runner.close()
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("mode", ["wav_file", "mp3"])
+def test_ready_deadline_depends_on_delivery(fixtures, tmp_path, monkeypatch, mode):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path, dlna_video_audio_mode=mode)
+        svc = ctx.server.video_service
+        original = AudioWorker.wait_ready
+        deadlines = []
+
+        async def capture(worker, timeout=None):
+            deadlines.append(timeout)
+            await original(worker, timeout)
+
+        monkeypatch.setattr(AudioWorker, "wait_ready", capture)
+        try:
+            source = SourceSpec.create(SOURCE, hint="mp4")
+            probe = await svc.inspect(source)
+            lease = await svc.prepare(AttemptKey("one", 1, 1), source, probe)
+            assert lease.plan.output == mode
+            if mode == "wav_file":
+                assert video_service.FIRST_FRAME_BUDGET_S < deadlines[0] < float("inf")
+            else:
+                assert deadlines == [video_service.FIRST_FRAME_BUDGET_S]
+        finally:
+            await _shutdown(ctx)
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("cancel_close", [False, True])
+def test_failed_prepare_holds_slot_until_worker_cleanup(fixtures, tmp_path, monkeypatch, cancel_close):
+    async def run():
+        ctx = await _assemble(fixtures, tmp_path)
+        svc = ctx.server.video_service
+        closing, release, closed = asyncio.Event(), asyncio.Event(), asyncio.Event()
+        original_close = AudioWorker.aclose
+
+        async def close(worker):
+            closing.set()
+            await release.wait()
+            await original_close(worker)
+            closed.set()
+
+        monkeypatch.setattr(AudioWorker, "start", AsyncMock())
+        monkeypatch.setattr(AudioWorker, "wait_ready", AsyncMock(side_effect=WorkerError("NO_OUTPUT")))
+        monkeypatch.setattr(AudioWorker, "aclose", close)
+        try:
+            source = SourceSpec.create(SOURCE, hint="mp4")
+            probe = await svc.inspect(source)
+            task = asyncio.create_task(svc.prepare(AttemptKey("one", 1, 1), source, probe))
+            await asyncio.wait_for(closing.wait(), 3)
+            held_during_close = svc._encode_sem.locked()
+            if cancel_close:
+                task.cancel()
+            release.set()
+            with pytest.raises(asyncio.CancelledError if cancel_close else VideoFault):
+                await task
+            assert held_during_close
+            assert closed.is_set()
+            assert not svc._encode_sem.locked()
+        finally:
+            release.set()
             await _shutdown(ctx)
     asyncio.run(run())
 

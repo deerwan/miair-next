@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+from types import SimpleNamespace
 
 import aiohttp
 import pytest
@@ -20,6 +21,7 @@ from app.engine.dlna.video_audio.gateway import (
 from app.engine.dlna.video_audio.models import (
     ACCESS_DENIED,
     NOT_FOUND,
+    SOURCE_CHANGED,
     SOURCE_FORBIDDEN,
     UPSTREAM_ERROR,
     URL_INVALID,
@@ -87,6 +89,35 @@ class TestSourcePolicy:
 
 
 class TestDnsGuard:
+    @pytest.mark.parametrize("scheme,default", [("http", 80), ("https", 443)])
+    def test_implicit_port_must_match_lan_entry(self, scheme, default, monkeypatch):
+        host = "192.168.1.5"
+
+        def resolve(name, port, *args):
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (host, port))]
+
+        monkeypatch.setattr(socket, "getaddrinfo", resolve)
+        policy = SourcePolicy([f"{host}:8090"])
+        for suffix in ("", f":{default}"):
+            with pytest.raises(VideoFault) as fault:
+                _run(validate_host_resolved(policy, f"{scheme}://{host}{suffix}/video.mp4"))
+            assert fault.value.reason == SOURCE_FORBIDDEN
+        _run(validate_host_resolved(policy, f"{scheme}://{host}:8090/video.mp4"))
+        for allowed in (host, f"{host}:{default}"):
+            _run(validate_host_resolved(SourcePolicy([allowed]), f"{scheme}://{host}/video.mp4"))
+
+    def test_long_strong_etag_changes_in_suffix(self):
+        def version(suffix):
+            etag = '"' + "a" * 140 + suffix + '"'
+            response = SimpleNamespace(headers={"ETag": etag, "Content-Length": "100"})
+            return SourceGateway._version_from_response(response, status=200)
+
+        ticket = SimpleNamespace(version=None, expected=version("1"))
+        SourceGateway._check_version(ticket, version("1"))
+        with pytest.raises(VideoFault) as fault:
+            SourceGateway._check_version(ticket, version("2"))
+        assert fault.value.reason == SOURCE_CHANGED
+
     def test_resolver_blocks_loopback(self):
         async def go():
             resolver = VideoResolver(SourcePolicy([]))

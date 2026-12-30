@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -107,6 +108,22 @@ class TestSchemaValidation:
 
 
 class TestSettingsApi:
+    def test_dependency_detection_runs_off_event_loop(self, tmp_path, monkeypatch):
+        cfg = _config(tmp_path)
+        orch = SimpleNamespace(
+            airplay_manager=None, airplay2_available=False, airplay2_running=False,
+            airplay2_error="", dlna_running=False, renderers=[],
+        )
+        caller = threading.get_ident()
+
+        def detect():
+            assert threading.get_ident() != caller
+            return {"ready": True}
+
+        monkeypatch.setattr("app.api.v1.settings.detect_dependencies", detect)
+        data = asyncio.run(get_settings_api(need_device_list=False, orch=orch, config=cfg))
+        assert data["dlna_video_dependencies"]["ready"]
+
     def test_save_and_reload(self, tmp_path):
         cfg = _config(tmp_path)
         cfg.dlna_port = 8201

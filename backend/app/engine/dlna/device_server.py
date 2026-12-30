@@ -40,6 +40,7 @@ from app.engine.dlna.soap_handler import (
     parse_soap_body,
 )
 from app.engine.dlna.video_audio.http_output import handle_video_audio
+from app.engine.dlna.video_audio.profiles import detect_dependencies
 from app.engine.dlna.video_audio.service import VideoAudioService
 from app.engine.dlna.templates import (
     AVTRANSPORT_SCPD,
@@ -1715,6 +1716,10 @@ class DeviceServer:
 
     async def start(self):
         """启动 HTTP 服务"""
+        # 预热能力缓存，避免首个 SOAP 请求在事件循环中启动 FFmpeg 探测。
+        if self.video_service is not None and getattr(self.config, "dlna_video_audio_enabled", False):
+            await asyncio.to_thread(detect_dependencies)
+
         # 启动所有事件管理器
         for em in self.event_managers.values():
             em.start_cleanup()

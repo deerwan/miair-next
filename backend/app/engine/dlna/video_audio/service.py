@@ -57,6 +57,8 @@ PROBE_BUDGET_S = 6.0
 PROBE_MAX_BYTES = 8 * 1024 * 1024
 PROBE_MAX_REQUESTS = 16
 FIRST_FRAME_BUDGET_S = 12.0
+# 完整 WAV 必须等到 FFmpeg 写完文件头并退出，不能使用实时流首帧期限。
+WAV_COMPLETION_BUDGET_S = 120.0
 ENCODE_QUEUE_MAX = 2
 ENCODE_QUEUE_WAIT_S = 2.0
 STREAM_WALL_LIMIT_S = 4 * 3600
@@ -520,7 +522,8 @@ class VideoAudioService:
             )
             await worker.start()
             try:
-                await worker.wait_ready(timeout=FIRST_FRAME_BUDGET_S)
+                timeout = WAV_COMPLETION_BUDGET_S if plan.output == "wav_file" else FIRST_FRAME_BUDGET_S
+                await worker.wait_ready(timeout=timeout)
             except WorkerError as err:
                 raise worker_error_to_fault(err) from None
             if plan.output == "wav_file":
@@ -556,14 +559,23 @@ class VideoAudioService:
         except Exception:  # noqa: BLE001
             raise VideoFault("ENCODE_FAILED") from None
         finally:
-            if got_slot:
-                self._release_encode_slot()
-            if worker is not None:
-                await worker.aclose()
-            if ticket_id:
-                gateway.close_ticket(ticket_id, "prepare_failed")
-            if workdir:
-                shutil.rmtree(workdir, ignore_errors=True)
+            try:
+                if worker is not None:
+                    # 清理期间收到 Stop 等取消请求时，也要回收 FFmpeg 子进程。
+                    closing = asyncio.create_task(worker.aclose())
+                    try:
+                        await asyncio.shield(closing)
+                    except asyncio.CancelledError:
+                        await closing
+                        raise
+            finally:
+                # 启动失败也要等转码进程退出后才能让下一次尝试占用名额。
+                if got_slot:
+                    self._release_encode_slot()
+                if ticket_id:
+                    gateway.close_ticket(ticket_id, "prepare_failed")
+                if workdir:
+                    shutil.rmtree(workdir, ignore_errors=True)
 
     async def _watch_worker(self, lease: StreamLease) -> None:
         try:

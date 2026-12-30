@@ -206,6 +206,24 @@ class TestCompleteFile:
             file_path=path, size=len(WAV), mime="audio/wav", ext=".wav", output="wav_file",
         )
 
+    def test_unsatisfiable_range_leaves_lease_readable(self, tmp_path):
+        lease = self._wav_lease(tmp_path)
+        callbacks = []
+        lease.on_http_finished = callbacks.append
+        lease.on_reader_closed = callbacks.append
+
+        async def fn(session, base):
+            async with session.get(base, headers={"Range": f"bytes={len(WAV)}-"}) as resp:
+                assert resp.status == 416
+                assert resp.headers["Content-Range"] == f"bytes */{len(WAV)}"
+            assert not lease.http_finished and not lease.first_body_written
+            assert not callbacks and lease.file_readers == 0
+            async with session.get(base) as resp:
+                assert resp.status == 200 and await resp.read() == WAV
+            assert lease.http_finished and lease.http_ok
+
+        asyncio.run(_serve(lease, fn))
+
     def test_head_and_full_get(self, tmp_path):
         lease = self._wav_lease(tmp_path)
 

@@ -262,15 +262,17 @@ class DLNARenderer:
         await asyncio.gather(*(t for t in tasks if t and t is not asyncio.current_task()),
                              return_exceptions=True)
 
-    async def _va_device_stop(self, *, pause: bool = False) -> None:
+    async def _va_device_stop(self, *, pause: bool = False) -> bool:
         gen = self._va_generation
         async with self._va_device_lock:
-            if self.speaker and gen == self._va_generation:
-                try:
-                    command = self.speaker.pause if pause else self.speaker.stop
-                    await asyncio.wait_for(command(), timeout=8.0)
-                except Exception:  # noqa: BLE001
-                    log.warning("event=va.control_failed dev=%s gen=%d", self.udn[:8], gen)
+            if not self.speaker or gen != self._va_generation:
+                return False
+            try:
+                command = self.speaker.pause if pause else self.speaker.stop
+                return bool(await asyncio.wait_for(command(), timeout=8.0))
+            except Exception:  # noqa: BLE001
+                log.warning("event=va.control_failed dev=%s gen=%d", self.udn[:8], gen)
+                return False
 
     def _va_clear_media(self, reason: str) -> None:
         self._va_reset_media(reason)
@@ -940,17 +942,19 @@ class DLNARenderer:
         return True
 
     async def _va_pause(self) -> bool:
-        need_device = False
         async with self._lock:
             if self.transport_state == TRANSPORT_STATE_PAUSED and self._va_phase == "PAUSED":
-                return True
-            if self._va_phase not in ("PREPARING", "WAIT_PULL", "STREAMING", "DRAINING"):
+                if not self._va_device_active:
+                    return True
+            elif self._va_phase not in ("PREPARING", "WAIT_PULL", "STREAMING", "DRAINING"):
                 raise VideoFault(TRANSITION_UNAVAILABLE)
             if self._va_probe is not None and not self._va_seekable:
                 raise VideoFault(TRANSITION_UNAVAILABLE)
+            # 先撤销旧流，避免设备在回复 Pause 前断开 GET 被判为播放失败。
             pos = self._va_clock.position(duration=self._va_duration or None)
             self._va_clock.set_frozen(pos)
             self._va_generation += 1
+            gen = self._va_generation
             self._va_cancel_task("_va_start_task")
             self._va_cancel_task("_va_pull_timer")
             self._va_drop_lease("pause")
@@ -961,19 +965,16 @@ class DLNARenderer:
             self._stuck_paused_since = time.time()
             self._accumulated_time = pos
             self._play_start_time = 0.0
-            need_device = self._va_device_active
-            self._va_device_active = False
-        if need_device:
-            await self._va_device_stop(pause=True)
-        await self.notify_state_change()
-        log.info(f"[{self.friendly_name}] 视频播放已暂停, 位置={pos:.1f}s")
-        return True
+        success = await self._va_finish_control(gen, pause=True)
+        if success:
+            log.info(f"[{self.friendly_name}] 视频播放已暂停, 位置={pos:.1f}s")
+        return success
 
     async def _va_stop(self) -> bool:
-        need_device = False
         async with self._lock:
             self._user_stopped = True
             self._va_generation += 1
+            gen = self._va_generation
             self._va_cancel_task("_va_start_task")
             self._va_cancel_task("_va_pull_timer")
             self._va_cancel_task("_va_probe_task")
@@ -989,16 +990,28 @@ class DLNARenderer:
             self._accumulated_time = 0.0
             self._play_start_time = 0.0
             self._stuck_paused_since = 0.0
-            need_device = self._va_device_active
-            self._va_device_active = False
-        if need_device:
-            await self._va_device_stop()
-        await self.notify_state_change()
+        success = await self._va_finish_control(gen)
         log.info(
             "event=va.closed dev=%s rev=%d gen=%d reason=user_stop",
-            self.udn[:8], self._va_media_revision, self._va_generation,
+            self.udn[:8], self._va_media_revision, gen,
         )
-        return True
+        return success
+
+    async def _va_finish_control(self, gen: int, *, pause: bool = False) -> bool:
+        # 仅装载视频时设备可能还在播放 Web 下发的音频，显式 Stop 始终下发。
+        success = (pause and not self._va_device_active) or await self._va_device_stop(pause=pause)
+        async with self._lock:
+            if not self._va_is_current(gen):
+                return False
+            if success:
+                self._va_device_active = False
+                self.transport_status = TRANSPORT_STATUS_OK
+                self._va_error_reason = None
+            else:
+                self.transport_status = TRANSPORT_STATUS_ERROR
+                self._va_error_reason = TRANSITION_UNAVAILABLE
+        await self.notify_state_change()
+        return success
 
     async def _va_seek(self, unit: str, target: str) -> bool:
         if unit != "REL_TIME":
@@ -1065,11 +1078,7 @@ class DLNARenderer:
             await self.notify_state_change()
         return True
 
-    async def _va_next(self, *, automatic: bool = False) -> None:
-        if automatic and self.play_mode == PLAY_MODE_REPEAT_ONE and self.current_uri:
-            if self._media_kind == "video":
-                await self._va_start_play(0.0)
-                return
+    async def _va_next(self) -> None:
         if self.next_uri:
             self._va_generation += 1
             gen, revision = self._va_generation, self._va_next_revision
@@ -1569,34 +1578,47 @@ class DLNARenderer:
             return await self._va_seek(unit, target)
         if unit == "REL_TIME":
             seconds = self._parse_time(target)
+            generation = self._va_generation
+            current_uri = self.current_uri
+
+            def still_current() -> bool:
+                return (
+                    self._media_kind != "video"
+                    and self._va_generation == generation
+                    and self.current_uri == current_uri
+                )
 
             # 先在锁外生成 seek URL（耗时操作：等待缓冲+ffmpeg）
             seek_url = None
-            current_uri = None
             duration = 0.0
-            if self.seek_url_func and self.speaker and self.current_uri:
+            if self.seek_url_func and self.speaker and current_uri:
                 async with self._lock:
+                    if not still_current():
+                        return False
                     duration = self._track_duration
-                    current_uri = self.current_uri
-                if current_uri:
-                    if duration <= 0 and self.probe_duration_func:
-                        # 元数据缺失时长: 从缓冲数据嗅探兜底, 避免静默降级软 Seek
-                        duration = await self.probe_duration_func(current_uri)
-                        if duration > 0:
-                            async with self._lock:
-                                if self.current_uri == current_uri and self._track_duration <= 0:
-                                    self._track_duration = duration
-                            log.info(
-                                f"[{self.friendly_name}] Seek: 元数据缺失时长, "
-                                f"已从音频数据嗅探: {duration:.1f}s"
-                            )
+                if duration <= 0 and self.probe_duration_func:
+                    # 元数据缺失时长: 从缓冲数据嗅探兜底, 避免静默降级软 Seek
+                    duration = await self.probe_duration_func(current_uri)
+                    async with self._lock:
+                        if not still_current():
+                            return False
+                        if duration > 0 and self._track_duration <= 0:
+                            self._track_duration = duration
                     if duration > 0:
-                        seek_url = await self.seek_url_func(
-                            current_uri, seconds, duration, self.udn
+                        log.info(
+                            f"[{self.friendly_name}] Seek: 元数据缺失时长, "
+                            f"已从音频数据嗅探: {duration:.1f}s"
                         )
+                if duration > 0:
+                    seek_url = await self.seek_url_func(
+                        current_uri, seconds, duration, self.udn
+                    )
 
             # 然后在锁内修改状态
             async with self._lock:
+                # 过期的音频结果不能在持锁时触发视频接管回调，也不能覆盖新曲目的进度。
+                if not still_current():
+                    return False
                 if seek_url:
                     log.info(
                         f"[{self.friendly_name}] Seek to {target} "
@@ -1612,8 +1634,12 @@ class DLNARenderer:
                     # 如果当前正在播放，先停止
                     if was_playing:
                         await self.speaker.stop()
+                        if not still_current():
+                            return False
                     
                     success = await self.speaker.play_url(seek_url, self._track_audio_id)
+                    if not still_current():
+                        return False
                     if success:
                         self._accumulated_time = seconds
 
@@ -1658,17 +1684,21 @@ class DLNARenderer:
 
     async def next_track(self, *, automatic: bool = False):
         """播放下一曲"""
-        if self._media_kind == "video" or (
-            self.next_uri and self._va_next_source is not None
-        ):
-            await self._va_next(automatic=automatic)
-            return
         if automatic and self.play_mode == PLAY_MODE_REPEAT_ONE and self.current_uri:
+            if self._media_kind == "video":
+                await self._va_start_play(0.0)
+                return
             # 到曲尾时重放当前 URI；手动 Next 仍遵循 SetNextAVTransportURI。
             self._accumulated_time = 0.0
             self._play_start_time = 0.0
             log.info(f"[{self.friendly_name}] 单曲循环: 从头重播当前曲目")
             await self.play()
+            return
+
+        if self._media_kind == "video" or (
+            self.next_uri and self._va_next_source is not None
+        ):
+            await self._va_next()
             return
 
         if self.next_uri:
@@ -1846,8 +1876,12 @@ class DLNARenderer:
             if self.transport_state == TRANSPORT_STATE_PLAYING:
                 return f"{pause}Stop{seek},Next"
             if self.transport_state == TRANSPORT_STATE_PAUSED:
+                if self._va_device_active:
+                    return f"Play,Pause,Stop{seek},Next"
                 return f"Play,Stop{seek},Next"
             if self.transport_state == TRANSPORT_STATE_STOPPED:
+                if self._va_phase == "STOPPED" and self.transport_status == TRANSPORT_STATUS_ERROR:
+                    return f"Play,Stop{seek}"
                 return f"Play{seek}"
             if self.transport_state == TRANSPORT_STATE_NO_MEDIA:
                 return ""

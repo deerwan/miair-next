@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import xml.etree.ElementTree as ET
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -64,6 +65,9 @@ class _FakeSpeaker:
 
 class _Conf:
     def __init__(self, **kw):
+        self.hostname = "127.0.0.1"
+        self.dlna_port = 18200
+        self.default_cover_url = ""
         self.dlna_video_audio_mode = "mp3"
         self.dlna_video_language = ""
         self.dlna_video_max_sessions = 1
@@ -170,7 +174,10 @@ class TestEvents:
         root = ET.fromstring(xml)
         inner = root.find(".//{*}LastChange").text
         assert "Play&lt;&gt;&amp;" in inner
-        assert 'val="A&quot;B"' in inner or 'val="A"B"' in inner
+        assert 'val="A&quot;B"' in inner
+        event = ET.fromstring(inner)
+        assert event.find(".//{*}TransportState").get("val") == 'A"B'
+        assert event.find(".//{*}CurrentTransportActions").get("val") == "Play<>&"
 
     def test_rendering_control_event(self):
         xml = build_rendering_control_event(135)
@@ -355,6 +362,91 @@ class TestSoapFaults:
             _call(renderer, AVTRANSPORT_URN, "Pause", {"InstanceID": "0"})
         )
         assert status == 500 and _fault_code(xml) == 701
+
+
+class TestTransportRaces:
+    @pytest.mark.parametrize("pending", ["duration", "seek", "fallback"])
+    def test_audio_seek_interrupted_by_video(self, pending):
+        async def run():
+            r = _video_renderer()
+            await r.set_av_transport_uri("http://fixture.invalid/song.mp3")
+            entered, release = asyncio.Event(), asyncio.Event()
+
+            async def delayed(*args):
+                entered.set()
+                await release.wait()
+                if pending == "duration":
+                    return 30.0
+                return "http://fixture.invalid/seek.mp3" if pending == "seek" else None
+
+            async def send(url, audio_id):
+                await r.before_speaker_play(url)
+                return True
+
+            r.speaker.play_url = AsyncMock(side_effect=send)
+            r._track_duration = 0.0 if pending == "duration" else 30.0
+            r.probe_duration_func = delayed
+            r.seek_url_func = AsyncMock(side_effect=delayed)
+            r._va_start_probe_locked = lambda: None
+            task = asyncio.create_task(r.seek("REL_TIME", "00:00:06"))
+            await asyncio.wait_for(entered.wait(), 2)
+            video = "http://fixture.invalid/clip.mp4"
+            await r.set_av_transport_uri(video)
+            release.set()
+            assert not await asyncio.wait_for(task, 1)
+            assert r.is_video_media() and r.current_uri == video
+            assert r._accumulated_time == 0 and r._track_duration == 0
+            r.speaker.play_url.assert_not_awaited()
+            if pending == "duration":
+                r.seek_url_func.assert_not_awaited()
+            assert await asyncio.wait_for(r.stop(), 1)
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("action", ["Stop", "Pause"])
+    @pytest.mark.parametrize("failure", [False, TimeoutError()])
+    def test_failed_device_control_can_be_retried(self, action, failure):
+        async def run():
+            r = _video_renderer()
+            r._media_kind = "video"
+            r._va_source = object()
+            r.transport_state = "PLAYING"
+            r._va_phase = "STREAMING"
+            r._va_device_active = True
+            command = AsyncMock(side_effect=[failure, True])
+            setattr(r.speaker, action.lower(), command)
+            _, status = await _call(r, AVTRANSPORT_URN, action, {"InstanceID": "0"})
+            assert status == 500
+            assert r._va_device_active
+            assert r.transport_status == "ERROR_OCCURRED"
+            assert action in r.get_current_transport_actions().split(",")
+            _, status = await _call(r, AVTRANSPORT_URN, action, {"InstanceID": "0"})
+            assert status == 200 and command.await_count == 2
+            assert not r._va_device_active
+            assert r.transport_status == "OK"
+            assert not r.video_audio_status()["reason"]
+
+        asyncio.run(run())
+
+    def test_repeat_audio_keeps_video_queued(self):
+        async def run():
+            r = _video_renderer()
+            audio, video = "http://fixture.invalid/song.mp3", "http://fixture.invalid/next.mp4"
+            await r.set_av_transport_uri(audio)
+            await r.set_next_av_transport_uri(video)
+            r.play_mode = "REPEAT_ONE"
+            r._accumulated_time = 15.0
+            r.play = AsyncMock(return_value=True)
+            r._va_promote_video = AsyncMock()
+            await r.next_track(automatic=True)
+            r.play.assert_awaited_once()
+            assert r.current_uri == audio and r.next_uri == video
+            assert r._accumulated_time == 0
+            await r.next_track(automatic=False)
+            r._va_promote_video.assert_awaited_once()
+            assert not r.next_uri
+
+        asyncio.run(run())
 
 
 class TestTransportActions:

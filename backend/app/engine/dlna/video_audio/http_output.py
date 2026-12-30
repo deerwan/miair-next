@@ -80,21 +80,22 @@ def _read_file_chunk(path: str, pos: int, size: int) -> bytes:
 
 
 async def _serve_file(request: web.Request, lease) -> web.StreamResponse:
+    # 仅在请求可实际读取文件时登记 reader。416 不应消耗播放会话的完成事件。
+    size = lease.file_size
+    if not size or not lease.file_path:
+        return web.Response(status=404, text="Not Found")
+    raw_range = request.headers.get("Range")
+    parsed = _parse_file_range(raw_range, size) if raw_range else None
+    if parsed is False:
+        return web.Response(
+            status=416,
+            headers={"Content-Range": f"bytes */{size}"},
+            text="Range Not Satisfiable",
+        )
     if not lease.claim_reader():
         return web.Response(status=503, text="Busy")
     ok = False
     try:
-        size = lease.file_size
-        if not size or not lease.file_path:
-            return web.Response(status=404, text="Not Found")
-        raw_range = request.headers.get("Range")
-        parsed = _parse_file_range(raw_range, size) if raw_range else None
-        if parsed is False:
-            return web.Response(
-                status=416,
-                headers={"Content-Range": f"bytes */{size}"},
-                text="Range Not Satisfiable",
-            )
         if parsed is None:
             start, end = 0, size - 1
             status = 200

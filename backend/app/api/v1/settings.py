@@ -3,6 +3,7 @@
 改进: 保存设置后不再重启整个进程, 而是热重启 DLNA/AirPlay 子服务。
 """
 
+import asyncio
 import logging
 
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
@@ -98,7 +99,7 @@ async def get_settings_api(
             getattr(config, "dlna_video_lan_sources", []) or []
         ),
     }
-    deps = detect_dependencies()
+    deps = await asyncio.to_thread(detect_dependencies)
     data["dlna_video_dependencies"] = {
         "ready": bool(deps.get("ready")),
         "error": deps.get("error", ""),
