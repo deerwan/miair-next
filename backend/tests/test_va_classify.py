@@ -166,6 +166,10 @@ class TestSniff:
 
 
 class TestSafeUriSummary:
+    def test_does_not_log_unknown_suffix(self):
+        assert "private" not in C.safe_uri_summary("https://cdn.example/file.private")
+        assert len(C.safe_uri_summary("https://cdn.example/file." + "a" * 1500)) < 50
+
     def test_hides_query_and_path_ids(self):
         summary = C.safe_uri_summary(
             "https://cdn.example/upgcxcode/00/00/secret-id.mp4?sign=abcdef&token=xyz"

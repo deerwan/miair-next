@@ -82,7 +82,7 @@ def run_smoke(source: str = SOURCE) -> None:
         ok("Play", Speed=1)
         wait_state("PLAYING")
         sleep(2.2)
-        assert ok("GetPositionInfo")["TrackURI"] == source
+        assert ok("GetPositionInfo")["TrackURI"] == ""
         ok("Pause")
         wait_state("PAUSED_PLAYBACK")
         ok("Seek", Unit="REL_TIME", Target="00:00:07")

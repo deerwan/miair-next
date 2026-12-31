@@ -357,38 +357,24 @@ class DLNARenderer:
             await self.notify_state_change()
             return True
 
-        cls = self._va_classify(uri, metadata)
-        if cls.kind == "manifest" or (
-            cls.kind == "invalid" and cls.reason == "INCOMPLETE_SEGMENT"
-        ):
-            if self._va_enabled:
-                raise VideoFault(cls.reason or "UNSUPPORTED_INPUT", stage="set")
-            log.warning(f"[{self.friendly_name}] 拒绝视频清单/分段资源: {cls.reason}")
-            return False
-        if cls.kind == "invalid":
-            if self._va_enabled:
-                raise VideoFault(cls.reason or "URL_INVALID", stage="set")
-            log.warning(f"[{self.friendly_name}] 拒绝非法媒体地址: {cls.reason}")
-            return False
-
-        video_like = cls.kind == "video_candidate" or (
-            cls.kind == "ambiguous" and self._va_enabled
-        )
         if not self._va_enabled:
-            if video_like or self._is_video_uri(uri):
-                log.warning(
-                    f"[{self.friendly_name}] 拒绝视频文件: {safe_uri_summary(uri)}"
-                )
+            if self._is_video_uri(uri):
+                log.warning(f"[{self.friendly_name}] 拒绝视频文件: {safe_uri_summary(uri)}")
                 return False
             return await self._legacy_set_uri(uri, metadata)
-        if not video_like:
+
+        cls = self._va_classify(uri, metadata)
+        if cls.kind in ("manifest", "invalid"):
+            raise VideoFault(cls.reason or "UNSUPPORTED_INPUT", stage="set")
+        if cls.kind not in ("video_candidate", "ambiguous"):
             return await self._legacy_set_uri(uri, metadata)
         await self._va_set_media(uri, metadata, cls)
         return True
 
     async def _legacy_set_uri(self, uri: str, metadata: str) -> bool:
-        was_video = self._media_kind == "video"
         async with self._lock:
+            was_video = self._media_kind == "video"
+            self._va_cancel_task("_play_check_task")
             if was_video:
                 self._va_reset_media("switch_audio")
             else:
@@ -448,6 +434,8 @@ class DLNARenderer:
         revision = self._va_media_revision
         async with self._lock:
             # 若之前播放的是旧音频, 取消其嗅探
+            if gen != self._va_generation:
+                return
             if self._duration_probe_task:
                 self._duration_probe_task.cancel()
                 self._duration_probe_task = None
@@ -490,7 +478,7 @@ class DLNARenderer:
             await self._va_device_stop()
         if was_playing and self._va_is_current(gen):
             try:
-                await self._va_start_play(0.0)
+                await self._va_start_play(0.0, gen)
             except VideoFault:
                 pass
         await self.notify_state_change()
@@ -555,13 +543,13 @@ class DLNARenderer:
                 self._va_probe_ready.set()
         await self.notify_state_change()
 
-    async def _va_start_play(self, offset: float) -> None:
+    async def _va_start_play(self, offset: float, expected_gen: int) -> bool:
         offset = float(offset or 0.0)
         if not math.isfinite(offset) or offset < 0:
             raise VideoFault(ILLEGAL_SEEK_TARGET)
         async with self._lock:
-            if self._media_kind != "video" or self._va_source is None:
-                raise VideoFault(TRANSITION_UNAVAILABLE)
+            if not self._va_is_current(expected_gen):
+                return False
             if self._va_probe_error is not None:
                 err = self._va_probe_error
                 raise VideoFault(err.reason, stage="play")
@@ -592,6 +580,7 @@ class DLNARenderer:
                 self._va_play_flow(key, source, offset, gen)
             )
         await self.notify_state_change()
+        return True
 
     async def _va_play_flow(self, key, source, offset: float, gen: int) -> None:
         svc = self.video_service
@@ -842,21 +831,19 @@ class DLNARenderer:
                     return
                 if not self._va_is_current(gen):
                     return
-                if lease.file_readers:
-                    idle_polls = 0
-                    if loop.time() - started > timeout:
-                        await self._va_fail(gen, VideoFault(PULL_TIMEOUT))
-                        return
-                    continue
                 pos = self._va_clock.position(duration=dur or None)
                 status = None
-                if self.speaker:
+                if self.speaker and not lease.file_readers:
                     try:
                         info = await asyncio.wait_for(self.speaker.get_status(), timeout=2.0)
                         status = info.get("status") if isinstance(info, dict) else None
                     except Exception:  # noqa: BLE001
                         status = None
                 if lease.file_readers:
+                    idle_polls = 0
+                    if loop.time() - started >= timeout:
+                        await self._va_fail(gen, VideoFault(PULL_TIMEOUT))
+                        return
                     continue
                 if status == 0:
                     idle_polls += 1
@@ -944,7 +931,10 @@ class DLNARenderer:
         await self.notify_state_change()
 
     async def _va_play(self) -> bool:
+        gen = self._va_generation
         async with self._lock:
+            if gen != self._va_generation:
+                return False
             if self._media_kind != "video" or self._va_source is None:
                 raise VideoFault(TRANSITION_UNAVAILABLE)
             if not self.speaker:
@@ -967,8 +957,7 @@ class DLNARenderer:
                 offset = 0.0
             self._va_error_reason = None
             self._va_start_probe_locked()
-        await self._va_start_play(offset)
-        return True
+        return await self._va_start_play(offset, gen)
 
     async def _va_pause(self) -> bool:
         async with self._lock:
@@ -1052,7 +1041,10 @@ class DLNARenderer:
         end_now = False
         notify_only = False
         need_stop = False
+        gen = self._va_generation
         async with self._lock:
+            if gen != self._va_generation:
+                return False
             if self._va_source is None:
                 raise VideoFault(TRANSITION_UNAVAILABLE)
             if self._va_probe_error is not None:
@@ -1101,8 +1093,7 @@ class DLNARenderer:
             await self.notify_state_change()
             return True
         if rebuild:
-            await self._va_start_play(seconds)
-            return True
+            return await self._va_start_play(seconds, gen)
         if notify_only:
             await self.notify_state_change()
         return True
@@ -1116,7 +1107,7 @@ class DLNARenderer:
             self._va_cancel_task("_va_probe_task")
             self._va_cancel_task("_play_check_task")
             self._va_drop_lease("next")
-            if self._media_kind == "audio" and self.abort_proxy_func:
+            if self._media_kind != "video" and self.abort_proxy_func:
                 self.abort_proxy_func(self.udn)
             self._va_device_active = False
             self._user_stopped = True
@@ -1135,36 +1126,26 @@ class DLNARenderer:
             if revision != self._va_next_revision:
                 await self.notify_state_change()
                 return
-            uri = self.next_uri
-            metadata = self.next_uri_metadata
-            next_class = self._va_next_class
-            self.next_uri = ""
-            self.next_uri_metadata = ""
-            self._va_next_source = None
-            self._va_next_class = None
-            self._va_next_revision += 1
-            if next_class is not None or self._va_classify(uri, metadata).kind in (
-                "video_candidate",
-                "ambiguous",
-            ):
-                cls = next_class or self._va_classify(uri, metadata)
-                if self._media_kind == "video":
-                    self._va_reset_media("next")
-                await self._va_promote_video(uri, metadata, cls)
-                return
-            # 下一项为旧音频路径
-            self._va_reset_media("next_audio")
-            self._media_kind = "audio"
+            # 停设备和切歌间隔期间可能已换源或重排队列，在锁内校验再消费。
             async with self._lock:
-                self.current_uri = uri
-                self.current_uri_metadata = metadata
-                self.transport_status = TRANSPORT_STATUS_OK
-                self._accumulated_time = 0.0
-                self._play_start_time = 0.0
-                self.transport_state = TRANSPORT_STATE_STOPPED
-                self._track_duration = self._parse_duration_from_metadata(metadata)
-                self._track_title, self._track_artist = self._parse_track_info(metadata)
-                self._track_audio_id = None
+                if gen != self._va_generation or revision != self._va_next_revision:
+                    return
+                uri, metadata = self.next_uri, self.next_uri_metadata
+                next_class = self._va_next_class
+                self.next_uri = self.next_uri_metadata = ""
+                self._va_next_source = self._va_next_class = None
+                self._va_next_revision += 1
+                self._va_reset_media("next")
+                if next_class is not None:
+                    self._va_promote_video(uri, metadata, next_class)
+                else:
+                    self._media_kind = "audio"
+                    self._load_queued_audio(uri, metadata)
+                gen = self._va_generation
+
+            if next_class is not None:
+                await self._va_start_play(0.0, gen)
+                return
             if self._duration_probe_task:
                 self._duration_probe_task.cancel()
                 self._duration_probe_task = None
@@ -1174,27 +1155,26 @@ class DLNARenderer:
                 )
             await self.play()
             return
-        # 无下一项: 自然结束只通知一次
-        was_dev_active = self._va_device_active
+
         self._va_generation += 1
+        gen = self._va_generation
         self._va_cancel_task("_va_start_task")
         self._va_cancel_task("_va_pull_timer")
+        self._va_cancel_task("_play_check_task")
         self._va_drop_lease("eof")
         self._va_device_active = False
-        gen = self._va_generation
-        if self.speaker and (self._media_kind == "video" or was_dev_active):
+        if self.speaker:
             await self._va_device_stop()
-            await asyncio.sleep(0.5)
             if gen != self._va_generation:
                 return
+            await asyncio.sleep(0.5)
         async with self._lock:
+            if gen != self._va_generation:
+                return
             if self._media_kind == "video":
-                dur = self._va_duration
                 pos = self._va_clock.freeze()
-                if dur and dur > 0:
-                    pos = dur
-                self._va_clock.set_frozen(pos)
-                self._accumulated_time = pos
+                self._va_clock.set_frozen(self._va_duration or pos)
+                self._accumulated_time = self._va_duration or pos
                 self._va_phase = "STOPPED"
             elif self._track_duration > 0:
                 self._accumulated_time = self._track_duration
@@ -1202,45 +1182,47 @@ class DLNARenderer:
             self.transport_state = TRANSPORT_STATE_STOPPED
             self.transport_status = TRANSPORT_STATUS_OK
             self._user_stopped = True
-            if self._play_check_task:
-                self._play_check_task.cancel()
-                self._play_check_task = None
         await self.notify_state_change()
 
-    async def _va_promote_video(self, uri: str, metadata: str, cls) -> None:
-        svc = self.video_service
-        if svc is None:
-            raise VideoFault("DEPENDENCY_MISSING")
+    def _load_queued_audio(self, uri: str, metadata: str) -> None:
+        self.current_uri = uri
+        self.current_uri_metadata = metadata
+        self.transport_status = TRANSPORT_STATUS_OK
+        self._accumulated_time = 0.0
+        self._play_start_time = 0.0
+        self.transport_state = TRANSPORT_STATE_STOPPED
+        self._track_duration = self._parse_duration_from_metadata(metadata)
+        self._track_title, self._track_artist = self._parse_track_info(metadata)
+        self._track_audio_id = None
+
+    def _va_promote_video(self, uri: str, metadata: str, cls) -> None:
         source = SourceSpec.create(uri, hint=cls.hint)
         self._va_media_revision += 1
         revision = self._va_media_revision
-        self._va_generation += 1
-        async with self._lock:
-            self._media_kind = "video"
-            self.current_uri = uri
-            self.current_uri_metadata = self._inject_default_cover(metadata)
-            self._va_source = source
-            self._va_class = cls
-            self._va_declared_duration = cls.declared_duration_s
-            self._va_probe = None
-            self._va_probe_error = None
-            self._va_probe_ready = asyncio.Event()
-            self._va_probe_revision = revision
-            self._va_probe_task = None
-            self._va_duration = 0.0
-            self._va_seekable = False
-            self._va_error_reason = None
-            self._va_seek_pending = False
-            self._va_clock.reset(0)
-            self._track_duration = 0.0
-            self._track_title, self._track_artist = self._parse_track_info(metadata)
-            self._track_audio_id = ""
-            self._accumulated_time = 0.0
-            self._play_start_time = 0.0
-            self.transport_status = TRANSPORT_STATUS_OK
-            self._va_phase = "LOADED"
-            self._va_start_probe_locked()
-        await self._va_start_play(0.0)
+        self._media_kind = "video"
+        self.current_uri = uri
+        self.current_uri_metadata = self._inject_default_cover(metadata)
+        self._va_source = source
+        self._va_class = cls
+        self._va_declared_duration = cls.declared_duration_s
+        self._va_probe = None
+        self._va_probe_error = None
+        self._va_probe_ready = asyncio.Event()
+        self._va_probe_revision = revision
+        self._va_probe_task = None
+        self._va_duration = 0.0
+        self._va_seekable = False
+        self._va_error_reason = None
+        self._va_seek_pending = False
+        self._va_clock.reset(0)
+        self._track_duration = 0.0
+        self._track_title, self._track_artist = self._parse_track_info(metadata)
+        self._track_audio_id = ""
+        self._accumulated_time = 0.0
+        self._play_start_time = 0.0
+        self.transport_status = TRANSPORT_STATUS_OK
+        self._va_phase = "LOADED"
+        self._va_start_probe_locked()
 
     async def _probe_track_duration(self, uri: str):
         """从缓冲音频数据嗅探曲长并回填 _track_duration (元数据缺失时)"""
@@ -1298,13 +1280,17 @@ class DLNARenderer:
         if not self._track_title or not self.speaker:
             return ""
         try:
-            self._track_audio_id = await asyncio.wait_for(
+            gen = self._va_generation
+            audio_id = await asyncio.wait_for(
                 self.speaker.search_audio_id(self._track_title, self._track_artist),
                 timeout=5.0,
             )
         except Exception as e:
             log.warning(f"[{self.friendly_name}] 触屏歌词搜索失败: {e}")
-            self._track_audio_id = ""
+            audio_id = ""
+        if gen != self._va_generation or self.is_video_media():
+            return ""
+        self._track_audio_id = audio_id
         if self._track_audio_id:
             log.info(
                 f"[{self.friendly_name}] 触屏歌词命中: "
@@ -1318,7 +1304,7 @@ class DLNARenderer:
         仅在元数据为空、或其中确实没有 upnp:albumArtURI 时兜底，
         尊重控制端传来的真实封面。返回处理后的元数据。
         """
-        if not metadata or "albumArtURI" not in metadata:
+        if self.config is not None and (not metadata or "albumArtURI" not in metadata):
             cover_url = resolve_default_cover_url(
                 self.config, self.config.hostname, self.config.dlna_port
             )
@@ -1359,13 +1345,20 @@ class DLNARenderer:
             "</item></DIDL-Lite>"
         )
 
+    async def _auto_next_audio(self, gen: int, revision: int) -> None:
+        if (gen != self._va_generation or revision != self._va_next_revision
+                or self.is_video_media() or self.transport_state != TRANSPORT_STATE_PLAYING):
+            return
+        await self.next_track(automatic=True)
+
     async def _check_play_status(self):
         """定期检查播放状态，当歌曲接近结束时主动触发下一曲"""
+        gen = self._va_generation
         near_end_count = 0  # 连续检测到接近结尾的次数
         while True:
             await asyncio.sleep(1)
             async with self._lock:
-                if self.transport_state != TRANSPORT_STATE_PLAYING:
+                if gen != self._va_generation or self.is_video_media() or self.transport_state != TRANSPORT_STATE_PLAYING:
                     break
                 
                 # 计算当前播放位置
@@ -1379,7 +1372,7 @@ class DLNARenderer:
                         log.info(f"[{self.friendly_name}] 歌曲即将结束，剩余 {self._track_duration - current_position:.1f} 秒")
                         # 主动触发下一曲
                         asyncio.get_running_loop().create_task(
-                            self.next_track(automatic=True)
+                            self._auto_next_audio(gen, self._va_next_revision)
                         )
                         break
                 elif self._track_duration <= 0 and current_position >= _UNKNOWN_DURATION_PLAY_LIMIT:
@@ -1391,7 +1384,7 @@ class DLNARenderer:
                         "模拟自然播完以重置计时"
                     )
                     asyncio.get_running_loop().create_task(
-                        self.next_track(automatic=True)
+                        self._auto_next_audio(gen, self._va_next_revision)
                     )
                     break
                 else:
@@ -1402,14 +1395,15 @@ class DLNARenderer:
         if self._media_kind == "video":
             return await self._va_play()
         # 恢复代理访问（暂停时会屏蔽，此处解除以便音箱重新拉取音频）
-        if self.resume_proxy_func:
-            self.resume_proxy_func(self.udn)
-
         needs_transcode = self._needs_transcode()
         play_url = None
         gen = self._va_generation
 
         async with self._lock:
+            if gen != self._va_generation or self.is_video_media():
+                return False
+            if self.resume_proxy_func:
+                self.resume_proxy_func(self.udn)
             if not self.current_uri:
                 log.warning(f"[{self.friendly_name}] Play 但没有设置 URI")
                 return False
@@ -1467,6 +1461,8 @@ class DLNARenderer:
             if self._va_generation != gen or self._media_kind == "video":
                 return False
             success = await self.speaker.play_url(play_url, audio_id)
+            if gen != self._va_generation or self.is_video_media():
+                return False
             if success:
                 self.transport_state = TRANSPORT_STATE_PLAYING
                 self._play_start_time = time.time()
@@ -1510,17 +1506,22 @@ class DLNARenderer:
         """暂停播放 (DLNA Pause)"""
         if self._media_kind == "video":
             return await self._va_pause()
-        # 中止媒体代理连接，让音箱失去音频源后停止播放
-        # 解决部分型号（如 L05C）通过 MiNA API 发送 stop/pause 无效的问题
-        if self.abort_proxy_func:
-            self.abort_proxy_func(self.udn)
-
+        gen = self._va_generation
         async with self._lock:
+            if gen != self._va_generation or self.is_video_media():
+                return False
+            if self.abort_proxy_func:
+                self.abort_proxy_func(self.udn)
             if not self.speaker:
                 self.transport_state = TRANSPORT_STATE_PAUSED
+                self._user_stopped = True
+                self._va_generation += 1
                 return True
             success = await self.speaker.pause()
+            if gen != self._va_generation or self.is_video_media():
+                return False
             if success:
+                self._va_generation += 1
                 # 累计播放时间
                 if self._play_start_time > 0:
                     self._accumulated_time += time.time() - self._play_start_time
@@ -1541,20 +1542,22 @@ class DLNARenderer:
         """停止播放 (DLNA Stop)"""
         if self._media_kind == "video":
             return await self._va_stop()
-        self._va_generation += 1
-        # 立即中止所有活跃的媒体代理连接，防止音箱在断开后播放缓存残余
-        if self.abort_proxy_func:
-            self.abort_proxy_func(self.udn)
-
-        # 停止后解除暂停屏蔽（暂停时会加入屏蔽集合）
-        if self.resume_proxy_func:
-            self.resume_proxy_func(self.udn)
-
+        gen = self._va_generation
         async with self._lock:
+            if gen != self._va_generation or self.is_video_media():
+                return False
+            self._va_generation += 1
+            gen = self._va_generation
+            if self.abort_proxy_func:
+                self.abort_proxy_func(self.udn)
+            if self.resume_proxy_func:
+                self.resume_proxy_func(self.udn)
             if not self.speaker:
                 self.transport_state = TRANSPORT_STATE_STOPPED
                 return True
             success = await self.speaker.stop()
+            if gen != self._va_generation or self.is_video_media():
+                return False
             if success:
                 self.transport_state = TRANSPORT_STATE_STOPPED
                 self._accumulated_time = 0.0
@@ -1715,7 +1718,7 @@ class DLNARenderer:
         """播放下一曲"""
         if automatic and self.play_mode == PLAY_MODE_REPEAT_ONE and self.current_uri:
             if self._media_kind == "video":
-                await self._va_start_play(0.0)
+                await self._va_start_play(0.0, self._va_generation)
                 return
             # 到曲尾时重放当前 URI；手动 Next 仍遵循 SetNextAVTransportURI。
             self._accumulated_time = 0.0
@@ -1724,117 +1727,41 @@ class DLNARenderer:
             await self.play()
             return
 
-        if self._media_kind == "video" or (
-            self.next_uri and self._va_next_source is not None
-        ):
-            await self._va_next()
-            return
-
-        if self.next_uri:
-            # 先停止当前播放
-            if self.abort_proxy_func:
-                self.abort_proxy_func(self.udn)
-            if self.speaker:
-                await self.speaker.stop()
-                log.info(f"[{self.friendly_name}] 已停止当前播放，准备切换到下一曲")
-                # 增加延迟到 1.0s，确保音箱完全停止播放并清空硬件缓存
-                await asyncio.sleep(1.0)
-            
-            # 更新播放信息
-            self.current_uri = self.next_uri
-            self.current_uri_metadata = self.next_uri_metadata
-            self.next_uri = ""
-            self.next_uri_metadata = ""
-            self._accumulated_time = 0.0
-            self._track_duration = self._parse_duration_from_metadata(
-                self.current_uri_metadata
-            )
-            # 新歌重新解析元数据并重置 audioID 缓存
-            self._track_title, self._track_artist = self._parse_track_info(
-                self.current_uri_metadata
-            )
-            self._track_audio_id = None
-
-            # 新曲元数据缺失时长时同样嗅探回填
-            if self._track_duration <= 0 and self.probe_duration_func:
-                if self._duration_probe_task:
-                    self._duration_probe_task.cancel()
-                    self._duration_probe_task = None
-                self._duration_probe_task = asyncio.get_running_loop().create_task(
-                    self._probe_track_duration(self.current_uri)
-                )
-
-            if self.speaker:
-                play_url = self.current_uri
-                if self.proxy_url_func:
-                    play_url = self.proxy_url_func(self.current_uri, self.udn)
-                audio_id = await self._resolve_audio_id()
-                async with self._lock:
-                    self.transport_state = TRANSPORT_STATE_TRANSITIONING
-                # abort_proxy_func 会屏蔽该 UDN 的新代理请求。音箱收到播放命令
-                # 后可能立即拉流，因此必须在发送命令前解除屏蔽。
-                if self.resume_proxy_func:
-                    self.resume_proxy_func(self.udn)
-                success = await self.speaker.play_url(play_url, audio_id)
-                async with self._lock:
-                    if success:
-                        self.transport_state = TRANSPORT_STATE_PLAYING
-                        self._play_start_time = time.time()
-                        # 启动播放状态检查任务
-                        if self._play_check_task:
-                            self._play_check_task.cancel()
-                            self._play_check_task = None
-                        self._play_check_task = asyncio.create_task(self._check_play_status())
-                    else:
-                        self.transport_state = TRANSPORT_STATE_STOPPED
-        else:
-            # 没有预设下一首 — 模拟"自然播完"信号
-            # 将位置设到曲末，让控制端判定为自然结束并自动推进播放列表
-            # 先停止当前播放，确保不会卡在最后三秒
-            if self.speaker:
-                await self.speaker.stop()
-                log.info(f"[{self.friendly_name}] 已停止当前播放，模拟自然播完")
-                # 添加短暂延迟，确保音箱完全停止播放
-                await asyncio.sleep(0.5)
-            
-            async with self._lock:
-                if self._track_duration > 0:
-                    self._accumulated_time = self._track_duration
-                self._play_start_time = 0.0
-                self.transport_state = TRANSPORT_STATE_STOPPED
-                # 取消播放状态检查任务
-                if self._play_check_task:
-                    self._play_check_task.cancel()
-                    self._play_check_task = None
-            log.info(
-                f"[{self.friendly_name}] 切歌: 无 next_uri，"
-                f"模拟自然播完 (位置={self._format_time(self._accumulated_time)})"
-            )
-        await self.notify_state_change()
+        await self._va_next()
 
     async def previous_track(self):
         """上一曲 (重新播放当前曲)"""
+        gen = self._va_generation
         if self._media_kind == "video":
             if self.transport_state == TRANSPORT_STATE_PAUSED:
                 async with self._lock:
+                    if not self._va_is_current(gen):
+                        return
                     self._va_clock.set_frozen(0.0)
                     self._accumulated_time = 0.0
                     self._va_seek_pending = True
                 await self.notify_state_change()
                 return
             try:
-                await self._va_start_play(0.0)
+                await self._va_start_play(0.0, gen)
             except VideoFault as err:
                 log.warning(f"[{self.friendly_name}] 视频上一曲失败: {err.reason}")
             return
         async with self._lock:
+            if gen != self._va_generation or self.is_video_media():
+                return
             self._accumulated_time = 0.0
             self._play_start_time = time.time()
         if self.speaker and self.current_uri:
+            audio_id = await self._resolve_audio_id()
+            if gen != self._va_generation or self.is_video_media():
+                return
             play_url = self.current_uri
             if self.proxy_url_func:
                 play_url = self.proxy_url_func(self.current_uri, self.udn)
-            await self.speaker.play_url(play_url, await self._resolve_audio_id())
+            await self.speaker.play_url(play_url, audio_id)
+            if gen != self._va_generation:
+                return
         await self.notify_state_change()
 
     async def set_next_av_transport_uri(self, uri: str, metadata: str = "") -> bool:
@@ -1847,31 +1774,15 @@ class DLNARenderer:
             self._va_next_class = None
             self._va_next_revision += 1
             return True
-        cls = self._va_classify(uri, metadata)
-        legacy_video = self._is_video_uri(uri)
-        if cls.kind == "manifest" or (
-            cls.kind == "invalid" and cls.reason == "INCOMPLETE_SEGMENT"
-        ):
-            if self._va_enabled:
-                raise VideoFault(cls.reason or "UNSUPPORTED_INPUT", stage="set")
-            log.warning(f"[{self.friendly_name}] 拒绝下一项视频清单/分段资源: {cls.reason}")
-            return False
-        if cls.kind == "invalid":
-            if self._va_enabled:
-                raise VideoFault(cls.reason or "URL_INVALID", stage="set")
-            log.warning(f"[{self.friendly_name}] 拒绝非法下一项地址: {cls.reason}")
-            return False
-        video_like = cls.kind == "video_candidate" or (
-            cls.kind == "ambiguous" and self._va_enabled
-        )
         if not self._va_enabled:
-            if video_like or legacy_video:
-                log.warning(
-                    f"[{self.friendly_name}] 拒绝视频下一项: {safe_uri_summary(uri)}"
-                )
+            if self._is_video_uri(uri):
+                log.warning(f"[{self.friendly_name}] 拒绝视频下一项: {safe_uri_summary(uri)}")
                 return False
         else:
-            if video_like:
+            cls = self._va_classify(uri, metadata)
+            if cls.kind in ("manifest", "invalid"):
+                raise VideoFault(cls.reason or "UNSUPPORTED_INPUT", stage="set")
+            if cls.kind in ("video_candidate", "ambiguous"):
                 self.next_uri = uri
                 self.next_uri_metadata = metadata
                 self._va_next_source = SourceSpec.create(uri, hint=cls.hint)
@@ -1941,8 +1852,8 @@ class DLNARenderer:
         return {
             "Track": "1" if self.current_uri else "0",
             "TrackDuration": self._format_time(duration),
-            "TrackMetaData": self.current_uri_metadata,
-            "TrackURI": self.current_uri,
+            "TrackMetaData": "" if self.is_video_media() else self.current_uri_metadata,
+            "TrackURI": "" if self.is_video_media() else self.current_uri,
             "RelTime": self._format_time(rel_time),
             "AbsTime": self._format_time(rel_time),
             "RelCount": "0",
@@ -1954,10 +1865,10 @@ class DLNARenderer:
         return {
             "NrTracks": "1" if self.current_uri else "0",
             "MediaDuration": self._format_time(self._track_duration),
-            "CurrentURI": self.current_uri,
-            "CurrentURIMetaData": self.current_uri_metadata,
-            "NextURI": self.next_uri,
-            "NextURIMetaData": self.next_uri_metadata,
+            "CurrentURI": "" if self.is_video_media() else self.current_uri,
+            "CurrentURIMetaData": "" if self.is_video_media() else self.current_uri_metadata,
+            "NextURI": "" if self._va_next_source is not None else self.next_uri,
+            "NextURIMetaData": "" if self._va_next_source is not None else self.next_uri_metadata,
             "PlayMedium": "NETWORK",
             "RecordMedium": "NOT_IMPLEMENTED",
             "WriteStatus": "NOT_IMPLEMENTED",

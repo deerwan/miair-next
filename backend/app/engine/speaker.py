@@ -24,6 +24,8 @@ class SpeakerController:
         self.auth = auth
         self.config = config
         self._last_volume: int = 50  # 用于 unmute 恢复
+        self._play_lock = asyncio.Lock()
+        self._play_revision = 0
         self.before_play_url: Callable[[str], Awaitable[None]] | None = None
         self.consecutive_login_failures: int = 0  # 实例级计数，避免多音箱共享干扰
 
@@ -85,34 +87,43 @@ class SpeakerController:
         audio_id: 小米云路线使用的 audioID (触屏歌词匹配命中的真实 ID)，
         为空时回退默认 audioID。
         """
+        self._play_revision += 1
+        revision = self._play_revision
         effective_audio_id = audio_id or self._default_audio_id()
         try:
             if self.before_play_url is not None:
                 await self.before_play_url(url)
+            if revision != self._play_revision:
+                return False
             await self.auth.ensure_login()
-            # 登录失效由 call_api 统一走三级降级链恢复并重试一次
-            # (MinaHTTPClient 的 401 → onTokenExpired → retry)
-            if self._should_use_music_api():
-                # 触屏歌词/封面开启时 _type=1 (audio_type=MUSIC) 是触屏进入
-                # 音乐语义的前提, 缺失时部分触屏型号 (X08C) 播放会话异常;
-                # 关闭时保持默认 _type=2 (audio_type 为空), 与既有行为一致
-                kwargs = {"audio_id": effective_audio_id}
-                if getattr(self.config, "touchscreen_lyrics", False):
-                    kwargs["_type"] = 1
-                ret = await self.auth.call_api(
-                    lambda: self.auth.mina_service.play_by_music_url(
-                        self.device_id, url, **kwargs
-                    ),
-                    label="play_by_music_url",
-                )
-                log.info("play_by_music_url device_id=%s accepted=%s", self.device_id, ret is not None)
-            else:
-                ret = await self.auth.call_api(
-                    lambda: self.auth.mina_service.play_by_url(self.device_id, url),
-                    label="play_by_url",
-                )
-                log.info("play_by_url device_id=%s accepted=%s", self.device_id, ret is not None)
-            return ret is not None
+            # 接管钩子可能需要渲染器的锁，必须在下发锁外执行。只串行化设备请求，
+            # 登录或排队期间已有更新的 Play 时，旧 URL 不再发送。
+            async with self._play_lock:
+                if revision != self._play_revision:
+                    return False
+                # 登录失效由 call_api 统一走三级降级链恢复并重试一次
+                # (MinaHTTPClient 的 401 → onTokenExpired → retry)
+                if self._should_use_music_api():
+                    # 触屏歌词/封面开启时 _type=1 (audio_type=MUSIC) 是触屏进入
+                    # 音乐语义的前提, 缺失时部分触屏型号 (X08C) 播放会话异常;
+                    # 关闭时保持默认 _type=2 (audio_type 为空), 与既有行为一致
+                    kwargs = {"audio_id": effective_audio_id}
+                    if getattr(self.config, "touchscreen_lyrics", False):
+                        kwargs["_type"] = 1
+                    ret = await self.auth.call_api(
+                        lambda: self.auth.mina_service.play_by_music_url(
+                            self.device_id, url, **kwargs
+                        ),
+                        label="play_by_music_url",
+                    )
+                    log.info("play_by_music_url device_id=%s accepted=%s", self.device_id, ret is not None)
+                else:
+                    ret = await self.auth.call_api(
+                        lambda: self.auth.mina_service.play_by_url(self.device_id, url),
+                        label="play_by_url",
+                    )
+                    log.info("play_by_url device_id=%s accepted=%s", self.device_id, ret is not None)
+                return ret is not None
         except Exception as e:
             log.error("play_url 失败: %s", type(e).__name__)
             return False

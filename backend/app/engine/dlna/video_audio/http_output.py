@@ -123,11 +123,12 @@ async def _serve_file(request: web.Request, lease) -> web.StreamResponse:
                     raise OSError("incomplete audio file")
                 await asyncio.wait_for(response.write(chunk), timeout=WRITE_TIMEOUT_S)
                 lease.note_body_written(len(chunk))
+                # 仅将已成功写出的区间计入覆盖，断开后可从下一字节续传。
+                lease.note_file_range(pos, pos + len(chunk))
                 pos += len(chunk)
                 remaining -= len(chunk)
             if remaining == 0:
                 await response.write_eof()
-                lease.note_file_range(start, end + 1)
         except (asyncio.TimeoutError, ConnectionError):
             # 探测连接可能被主动断开，后续 Range 仍可补齐此次未完成的区间。
             response.force_close()

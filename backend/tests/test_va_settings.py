@@ -24,6 +24,16 @@ def _config(tmp_path):
 
 
 class TestConfigDefaults:
+    @pytest.mark.parametrize("bad", ["false", "bad", [], {}, None, 0.5])
+    def test_invalid_manual_values_fail_closed(self, tmp_path, bad):
+        (tmp_path / "config.json").write_text(json.dumps({
+            "dlna_video_audio_enabled": bad, "dlna_video_advertise": bad,
+            "dlna_video_max_sessions": bad, "dlna_video_language": {},
+        }), encoding="utf-8")
+        cfg = Config.load(str(tmp_path))
+        assert cfg.dlna_video_audio_enabled is cfg.dlna_video_advertise is False
+        assert cfg.dlna_video_max_sessions == 1 and cfg.dlna_video_language == ""
+
     def test_defaults_off(self, tmp_path):
         cfg = _config(tmp_path)
         assert cfg.dlna_video_audio_enabled is False
@@ -40,7 +50,7 @@ class TestConfigDefaults:
         cfg.dlna_video_language = " ZH-CN "
         cfg.dlna_video_lan_sources = [
             "192.168.1.5:8090", "*.local", "http://1.2.3.4/path", "nas.local",
-            "[fd00::1]:9000", "bad-port:xx", "1.2.3.4:70000", "", 123,
+            "[fd00::1]:9000", "bad-port:xx", "nas:²", "1.2.3.4:70000", "", 123,
         ]
         cfg.__post_init__()
         assert cfg.dlna_video_audio_mode == "mp3"
@@ -108,6 +118,16 @@ class TestSchemaValidation:
 
 
 class TestSettingsApi:
+    def test_dependency_refresh_replaces_negative_result(self, monkeypatch):
+        from app.engine.dlna.video_audio import profiles
+
+        results = iter([{"ready": False}, {"ready": True}])
+        monkeypatch.setattr(profiles, "_dependency_cache", None)
+        monkeypatch.setattr(profiles, "_probe_dependencies", lambda: next(results))
+        assert not profiles.dependencies_ready()
+        assert profiles.detect_dependencies(refresh=True)["ready"]
+        assert profiles.dependencies_ready()
+
     def test_dependency_detection_runs_off_event_loop(self, tmp_path, monkeypatch):
         cfg = _config(tmp_path)
         orch = SimpleNamespace(
@@ -116,12 +136,13 @@ class TestSettingsApi:
         )
         caller = threading.get_ident()
 
-        def detect():
+        def detect(*, refresh):
+            assert refresh is True
             assert threading.get_ident() != caller
             return {"ready": True}
 
         monkeypatch.setattr("app.api.v1.settings.detect_dependencies", detect)
-        data = asyncio.run(get_settings_api(need_device_list=False, orch=orch, config=cfg))
+        data = asyncio.run(get_settings_api(orch=orch, config=cfg, refresh_video_dependencies=True))
         assert data["dlna_video_dependencies"]["ready"]
 
     def test_save_and_reload(self, tmp_path):

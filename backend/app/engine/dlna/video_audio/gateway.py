@@ -13,7 +13,9 @@ import logging
 import re
 import secrets
 import socket
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from urllib.parse import urljoin, urlsplit
 
@@ -42,6 +44,10 @@ log = logging.getLogger("miair")
 
 MEDIA_UA = "MiAirNext/1.0 (media-gateway)"
 MAX_REDIRECTS = 5
+_DNS_TIMEOUT_S = 3.0
+_DNS_WORKERS = 4
+_DNS_POOL = ThreadPoolExecutor(max_workers=_DNS_WORKERS, thread_name_prefix="video-dns")
+_DNS_SLOTS = threading.BoundedSemaphore(_DNS_WORKERS)
 _REDIRECT_CODES = (301, 302, 303, 307, 308)
 _ALLOWED_MIME_PREFIXES = ("audio/", "video/", "application/octet-stream", "application/mp4")
 _MAX_RANGE_LEN = 64
@@ -141,6 +147,24 @@ class SourcePolicy:
         return scheme, host, port, path
 
 
+async def _resolve_addresses(host: str, port: int, family=socket.AF_UNSPEC):
+    # 超时只能取消等待，无法终止 libc 解析。由工作线程的 Future 释放名额，
+    # 不让慢 DNS 占满 asyncio 默认线程池，也不积压待执行的解析请求。
+    slots = _DNS_SLOTS
+    if not slots.acquire(blocking=False):
+        raise OSError("video DNS busy")
+    try:
+        job = _DNS_POOL.submit(socket.getaddrinfo, host, port, family, socket.SOCK_STREAM, socket.IPPROTO_TCP)
+    except BaseException:
+        slots.release()
+        raise
+    job.add_done_callback(lambda _: slots.release())
+    try:
+        return await asyncio.wait_for(asyncio.wrap_future(job), timeout=_DNS_TIMEOUT_S)
+    except asyncio.TimeoutError:
+        raise OSError("video DNS timeout") from None
+
+
 class VideoResolver(AbstractResolver):
     """aiohttp connector 解析器: 连接时对全部解析结果套用视频 IP 策略。"""
 
@@ -148,11 +172,8 @@ class VideoResolver(AbstractResolver):
         self._policy = policy
 
     async def resolve(self, host, port=0, family=socket.AF_UNSPEC):
-        loop = asyncio.get_running_loop()
         try:
-            infos = await loop.getaddrinfo(
-                host, port, family=family, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
-            )
+            infos = await _resolve_addresses(host, port, family)
         except (socket.gaierror, UnicodeError) as exc:
             raise OSError(f"resolve failed: {host}") from exc
         if not infos:
@@ -183,9 +204,7 @@ async def validate_host_resolved(policy: SourcePolicy, url: str) -> None:
     scheme, host, port, _path = policy.check_structure(url)
     url_port = port if port is not None else (443 if scheme == "https" else 80)
     try:
-        infos = await asyncio.to_thread(
-            socket.getaddrinfo, host, url_port, 0, socket.SOCK_STREAM, socket.IPPROTO_TCP
-        )
+        infos = await _resolve_addresses(host, url_port)
     except (socket.gaierror, UnicodeError, OSError) as exc:
         raise VideoFault(UPSTREAM_ERROR) from exc
     if not infos:

@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import aiohttp
+import pytest
 from aiohttp import web
 
 from app.engine.dlna.video_audio.http_output import handle_video_audio
@@ -198,6 +201,33 @@ WAV = b"RIFF" + (992).to_bytes(4, "little") + b"WAVE" + bytes(range(256)) * 4 + 
 
 
 class TestCompleteFile:
+    @pytest.mark.parametrize("failure", [ConnectionResetError, asyncio.TimeoutError])
+    def test_retry_after_successful_prefix(self, tmp_path, monkeypatch, failure):
+        lease = self._wav_lease(tmp_path)
+        content = bytes(range(256)) * 512
+        (tmp_path / "out.wav").write_bytes(content)
+        lease.file_size = len(content)
+
+        async def run():
+            response = SimpleNamespace(
+                prepare=AsyncMock(), write=AsyncMock(side_effect=[None, failure()]),
+                write_eof=AsyncMock(), force_close=lambda: None,
+            )
+            with monkeypatch.context() as patch:
+                patch.setattr(web, "StreamResponse", lambda **kwargs: response)
+                req = SimpleNamespace(method="GET", headers={}, match_info={"token": "tok", "filename": lease.filename})
+                await handle_video_audio(req, _Service("tok", lease))
+            assert lease.bytes_written == 65536 and not lease.http_finished
+
+            async def resume(session, url):
+                async with session.get(url, headers={"Range": "bytes=65536-"}) as resp:
+                    assert resp.status == 206 and await resp.read() == content[65536:]
+                assert lease.http_finished and lease.http_ok
+                assert lease.bytes_written == len(content)
+
+            await _serve(lease, resume)
+        asyncio.run(run())
+
     def _wav_lease(self, tmp_path):
         path = tmp_path / "out.wav"
         path.write_bytes(WAV)

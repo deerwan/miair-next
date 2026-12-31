@@ -94,6 +94,7 @@ class DeviceServer:
         self.event_managers: dict[str, EventManager] = {}  # udn -> EventManager
         self.app = web.Application()
         self._runner = None
+        self._stopping = False
         self._poll_task: asyncio.Task | None = None
         # 音频缓冲系统
         # 并发模型: 这三个字典由事件循环单线程访问, 读写在无 await 的同步段内
@@ -1341,6 +1342,8 @@ class DeviceServer:
 
     async def _handle_control(self, request: web.Request) -> web.Response:
         """处理 SOAP 控制请求"""
+        if self._stopping:
+            return web.Response(status=503)
         renderer = self._get_renderer(request)
         if not renderer:
             return web.Response(status=404, text="Device not found")
@@ -1356,6 +1359,8 @@ class DeviceServer:
 
         # 解析请求体
         body = await request.text()
+        if self._stopping:
+            return web.Response(status=503)
         params = parse_soap_body(body)
 
         # 处理请求 (handle_soap_request 内部已把参数错误/执行异常转成规范 Fault;
@@ -1381,6 +1386,8 @@ class DeviceServer:
 
     async def _handle_subscribe(self, request: web.Request) -> web.Response:
         """处理 SUBSCRIBE 请求"""
+        if self._stopping:
+            return web.Response(status=503)
         udn = request.match_info.get("udn", "")
         service = request.match_info.get("service", "")
         event_manager = self.event_managers.get(udn)
@@ -1679,7 +1686,7 @@ class DeviceServer:
                     self._resume_tasks[udn].cancel()
                 delay = self.config.resume_delay_seconds
                 self._resume_tasks[udn] = asyncio.create_task(
-                    self._auto_resume_after_delay(udn, delay)
+                    self._auto_resume_after_delay(udn, delay, renderer, renderer._va_generation)
                 )
                 log.info(
                     f"[{renderer.friendly_name}] 将在 {delay} 秒后自动恢复播放"
@@ -1692,30 +1699,30 @@ class DeviceServer:
 
         return f"{old_state} -> {new_state}"
 
-    async def _auto_resume_after_delay(self, udn: str, delay: int):
-        """实验性功能：延迟后自动恢复播放"""
+    async def _auto_resume_after_delay(self, udn: str, delay: int, renderer, generation: int):
+        """只恢复被打断的那一代音频，用户暂停或替换媒体后计时器失效。"""
         try:
             await asyncio.sleep(delay)
-            renderer = self.renderers.get(udn)
-            if not renderer:
-                return
-            
-            # 检查当前状态是否仍然是PAUSED
-            if renderer.transport_state == TRANSPORT_STATE_PAUSED:
+            if (
+                self.renderers.get(udn) is renderer
+                and renderer._va_generation == generation
+                and not renderer.is_video_media()
+                and not renderer._user_stopped
+                and renderer.transport_state == TRANSPORT_STATE_PAUSED
+            ):
                 log.info(f"[{renderer.friendly_name}] 自动恢复播放")
                 await renderer.play()
-            
-            # 清除任务引用
-            if udn in self._resume_tasks:
-                del self._resume_tasks[udn]
         except asyncio.CancelledError:
-            # 任务被取消，正常情况
             pass
         except Exception as e:
             log.error(f"自动恢复播放失败: {e}")
+        finally:
+            if self._resume_tasks.get(udn) is asyncio.current_task():
+                self._resume_tasks.pop(udn, None)
 
     async def start(self):
         """启动 HTTP 服务"""
+        self._stopping = False
         # 预热能力缓存，避免首个 SOAP 请求在事件循环中启动 FFmpeg 探测。
         if self.video_service is not None and getattr(self.config, "dlna_video_audio_enabled", False):
             await asyncio.to_thread(detect_dependencies)
@@ -1743,6 +1750,7 @@ class DeviceServer:
         "SSDP 已停但 HTTP 仍在监听 / 会话未关闭" 的半死状态。
         尤其是轮询任务的 await —— 历史缺陷下它会带着 RuntimeError 抛出。
         """
+        self._stopping = True
         # 停止轮询
         if self._poll_task:
             self._poll_task.cancel()

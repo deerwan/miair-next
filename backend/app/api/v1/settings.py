@@ -41,6 +41,7 @@ async def get_settings_api(
     need_device_list: bool = False,
     orch: Orchestrator = Depends(get_orchestrator),
     config=Depends(get_engine_config),
+    refresh_video_dependencies: bool = False,
 ):
     """获取当前设置和设备列表"""
     data = {
@@ -99,7 +100,7 @@ async def get_settings_api(
             getattr(config, "dlna_video_lan_sources", []) or []
         ),
     }
-    deps = await asyncio.to_thread(detect_dependencies)
+    deps = await asyncio.to_thread(detect_dependencies, refresh=refresh_video_dependencies)
     data["dlna_video_dependencies"] = {
         "ready": bool(deps.get("ready")),
         "error": deps.get("error", ""),

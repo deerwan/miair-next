@@ -73,9 +73,9 @@ export interface Settings {
   device_list?: { miotDID: string; hardware: string; name: string }[]
 }
 
-export async function fetchSettings(needDeviceList = false): Promise<Settings> {
+export async function fetchSettings(needDeviceList = false, refreshVideoDependencies = false): Promise<Settings> {
   const { data } = await http.get('/settings', {
-    params: { need_device_list: needDeviceList },
+    params: { need_device_list: needDeviceList, refresh_video_dependencies: refreshVideoDependencies },
   })
   return data
 }

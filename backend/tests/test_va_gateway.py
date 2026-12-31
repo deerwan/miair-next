@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import socket
+import threading
 from types import SimpleNamespace
 
 import aiohttp
@@ -89,6 +90,39 @@ class TestSourcePolicy:
 
 
 class TestDnsGuard:
+    @pytest.mark.parametrize("cancel", [False, True])
+    def test_resolution_keeps_slot_until_thread_returns(self, monkeypatch, cancel):
+        started, release = threading.Event(), threading.Event()
+        slots = threading.BoundedSemaphore(1)
+
+        def slow(host, port, *args):
+            assert threading.current_thread().name.startswith("video-dns")
+            started.set()
+            release.wait(3)
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+
+        monkeypatch.setattr(G, "_DNS_SLOTS", slots)
+        monkeypatch.setattr(G, "_DNS_TIMEOUT_S", 0.1)
+        monkeypatch.setattr(socket, "getaddrinfo", slow)
+
+        async def run():
+            policy = SourcePolicy([])
+            task = asyncio.create_task(validate_host_resolved(policy, "https://fixture.invalid/clip.mp4"))
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                if cancel:
+                    task.cancel()
+                with pytest.raises(asyncio.CancelledError if cancel else VideoFault):
+                    await task
+                with pytest.raises(OSError, match="busy"):
+                    await VideoResolver(policy).resolve("fixture.invalid", 443)
+            finally:
+                release.set()
+            assert await asyncio.to_thread(slots.acquire, True, 2)
+            slots.release()
+            assert await VideoResolver(policy).resolve("fixture.invalid", 443)
+        _run(run())
+
     @pytest.mark.parametrize("scheme,default", [("http", 80), ("https", 443)])
     def test_implicit_port_must_match_lan_entry(self, scheme, default, monkeypatch):
         host = "192.168.1.5"
@@ -129,15 +163,13 @@ class TestDnsGuard:
 
     def test_resolver_rejects_mixed_dns_results(self, monkeypatch):
         async def go():
-            loop = asyncio.get_running_loop()
-
-            async def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+            def fake_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
                 return [
                     (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port)),
                     (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("127.0.0.1", port)),
                 ]
 
-            monkeypatch.setattr(loop, "getaddrinfo", fake_getaddrinfo)
+            monkeypatch.setattr(socket, "getaddrinfo", fake_getaddrinfo)
             resolver = VideoResolver(SourcePolicy([]))
             with pytest.raises(OSError):
                 await resolver.resolve("cdn.example", 80)

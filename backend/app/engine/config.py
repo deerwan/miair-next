@@ -200,12 +200,17 @@ class Config:
             self.airplay_stream_format = "auto"
         self.airplay2_port = max(1, min(65535, self.airplay2_port))
         self.airplay2_output_latency_ms = max(0, min(4000, self.airplay2_output_latency_ms))
+        # 手写 JSON 仅接受真正的布尔值，字符串 "false" 不能开启投放或广播。
+        self.dlna_video_audio_enabled = self.dlna_video_audio_enabled is True
+        self.dlna_video_advertise = self.dlna_video_advertise is True
         if self.dlna_video_audio_mode not in (
             "mp3", "auto", "aac_adts", "mp3_copy", "wav_file"
         ):
             self.dlna_video_audio_mode = "mp3"
-        self.dlna_video_max_sessions = max(1, min(4, int(self.dlna_video_max_sessions or 1)))
-        self.dlna_video_language = str(self.dlna_video_language or "").strip().lower()[:16]
+        limit = self.dlna_video_max_sessions
+        self.dlna_video_max_sessions = max(1, min(4, limit)) if type(limit) is int else 1
+        lang = self.dlna_video_language
+        self.dlna_video_language = lang.strip().lower()[:16] if isinstance(lang, str) else ""
         self.dlna_video_lan_sources = self._normalize_lan_sources(
             self.dlna_video_lan_sources
         )
@@ -256,7 +261,7 @@ class Config:
         if not isinstance(entries, (list, tuple)):
             return []
         result = []
-        for raw in entries:
+        for raw in entries[:16]:
             if not isinstance(raw, str):
                 continue
             item = raw.strip().lower()
@@ -271,13 +276,13 @@ class Config:
                     continue
                 host = item[1:end]
                 rest = item[end + 1:]
-                if rest.startswith(":") and rest[1:].isdigit():
+                if rest.startswith(":") and rest[1:].isdecimal():
                     port = int(rest[1:])
                 elif rest:
                     continue
             elif item.count(":") == 1:
                 host, port_text = item.split(":", 1)
-                if not port_text.isdigit():
+                if not port_text.isdecimal():
                     continue
                 port = int(port_text)
             if not host or (port is not None and not 1 <= port <= 65535):

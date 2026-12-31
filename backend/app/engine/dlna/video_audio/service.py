@@ -64,6 +64,7 @@ ENCODE_QUEUE_MAX = 2
 ENCODE_QUEUE_WAIT_S = 2.0
 STREAM_WALL_LIMIT_S = 4 * 3600
 STREAM_MAX_SOURCE_BYTES = 8 * 1024 * 1024 * 1024
+STREAM_MAX_REQUESTS = 4096
 MAX_COMPLETE_FILE_BYTES = 64 * 1024 * 1024
 
 
@@ -511,7 +512,7 @@ class VideoAudioService:
                 key,
                 deadline=wall_deadline,
                 max_bytes=STREAM_MAX_SOURCE_BYTES,
-                max_requests=10_000_000,
+                max_requests=STREAM_MAX_REQUESTS,
                 ttl=None,
                 expected=probe.source_version,
             )

@@ -296,6 +296,8 @@ def safe_uri_summary(uri: str) -> str:
         parts = urlsplit(uri)
         host = parts.hostname or "?"
         ext = _path_suffix(parts.path)
+        if ext not in (AUDIO_EXTENSIONS | VIDEO_EXTENSIONS | MANIFEST_EXTENSIONS | _UNSUPPORTED_SEGMENT_EXTENSIONS):
+            ext = ""
         port = f":{parts.port}" if parts.port else ""
         return f"{parts.scheme}://{host}{port}/…{ext or ''}"
     except Exception:  # noqa: BLE001

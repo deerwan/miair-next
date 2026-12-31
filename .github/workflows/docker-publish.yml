@@ -50,6 +50,13 @@ jobs:
           ruff check .
           ruff check app/engine/airplay/shairport_server.py app/engine/airplay/timed_audio.py
 
+      - name: Install FFmpeg for media integration tests
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg
+          ffmpeg -version
+          ffprobe -version
+
       - name: Backend tests (pytest)
         working-directory: backend
         run: python -m pytest tests/ -v

@@ -214,9 +214,9 @@ def test_play_idempotent_and_stop_revokes(fixtures, tmp_path):
             await runner.ok("Stop")
             assert ctx.renderer.transport_state == "STOPPED"
             info = await runner.ok("GetMediaInfo")
-            assert info["CurrentURI"] == SOURCE
+            assert ctx.renderer.current_uri == SOURCE and info["CurrentURI"] == ""
             pos = await runner.ok("GetPositionInfo")
-            assert pos["TrackURI"] == SOURCE
+            assert pos["TrackURI"] == "" and pos["TrackMetaData"] == ""
             assert pos["RelTime"] == "00:00:00"
         finally:
             runner.close()
@@ -334,7 +334,7 @@ def test_next_track_promotes_multi_track_default(fixtures, tmp_path):
             assert ctx.fake.tones, "next track produced no tone"
             assert all(abs(t["tone_hz"] - 440) <= 25 for t in ctx.fake.tones), ctx.fake.tones
             info = await runner.ok("GetMediaInfo")
-            assert info["CurrentURI"] == NEXT_SOURCE
+            assert ctx.renderer.current_uri == NEXT_SOURCE and info["CurrentURI"] == ""
             await runner.ok("Stop")
             await runner.wait("STOPPED")
             assert len(ctx.fake.commands) == 2

@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import shutil
 import subprocess
-from functools import lru_cache
+import threading
 
 from .models import (
     PlaybackPlan,
@@ -13,7 +13,7 @@ from .models import (
     SourceSpec,
     TrackInfo,
 )
-from .probe import input_options
+from .probe import INPUT_LIMITS, input_options
 
 OUTPUT_SPECS = {
     "mp3": ("audio/mpeg", ".mp3"),
@@ -27,8 +27,23 @@ MP3_SAMPLE_RATES = {8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000
 MP3_BITRATES = (32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)
 
 
-@lru_cache(maxsize=1)
-def detect_dependencies() -> dict:
+_dependency_lock = threading.Lock()
+_dependency_cache: dict | None = None
+
+
+def detect_dependencies(*, refresh: bool = False) -> dict:
+    """运行中的请求沿用上次结果，新探测完成后一次性替换。"""
+    global _dependency_cache
+    previous = _dependency_cache
+    if previous is not None and not refresh:
+        return previous
+    with _dependency_lock:
+        if previous is _dependency_cache:
+            _dependency_cache = _probe_dependencies()
+        return _dependency_cache
+
+
+def _probe_dependencies() -> dict:
     """探测本机是否具备视频音频提取所需的 FFmpeg 能力 (只读探测, 缓存)。"""
     ffmpeg = shutil.which("ffmpeg")
     ffprobe = shutil.which("ffprobe")
@@ -180,6 +195,7 @@ def build_ffmpeg_argv(
     args = [
         binary,
         "-nostdin", "-hide_banner", "-loglevel", "error",
+        *INPUT_LIMITS, "-filter_threads", "1",
         "-protocol_whitelist", "http,tcp",
         "-rw_timeout", "8000000",
         "-probesize", "2097152",

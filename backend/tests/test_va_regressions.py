@@ -15,6 +15,32 @@ from tests.test_va_integration import fixtures as fixtures
 from tests.test_va_worker import _drain
 
 
+def test_drain_deadline_with_reader_during_status_poll(monkeypatch):
+    from tests.test_va_protocol import _video_renderer
+
+    async def run():
+        r = _video_renderer()
+        r._media_kind = "video"
+        r._va_source = object()
+        lease = SimpleNamespace(closed=False, file_readers=0)
+        r._va_lease = lease
+        r._va_fail = AsyncMock()
+        monkeypatch.setattr(renderer_module, "_VA_DRAIN_POLL_S", 0)
+        monkeypatch.setattr(renderer_module, "_VA_DRAIN_TIMEOUT_S", 0)
+
+        async def during_poll():
+            lease.file_readers = 1
+            asyncio.get_running_loop().call_later(0.02, setattr, lease, "file_readers", 0)
+            return {"status": 0}
+
+        r.speaker.get_status = AsyncMock(side_effect=during_poll)
+        await asyncio.wait_for(r._va_drain_wait(lease, r._va_generation), 1)
+        r.speaker.get_status.assert_awaited_once()
+        r._va_fail.assert_awaited_once()
+        assert r._va_fail.await_args.args[1].reason == "PULL_TIMEOUT"
+    asyncio.run(run())
+
+
 def test_short_stream_before_prefill():
     async def run():
         worker = AudioWorker([

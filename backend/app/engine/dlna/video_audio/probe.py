@@ -23,6 +23,8 @@ from .models import (
 PROBESIZE = "2097152"
 ANALYZEDURATION = "3000000"
 RW_TIMEOUT_US = "8000000"
+# 限制单次分配与解码线程数。进程总内存和 CPU 配额由部署环境控制。
+INPUT_LIMITS = ("-max_alloc", "134217728", "-threads", "2")
 MAX_STREAMS = 64
 MAX_JSON_BYTES = 256 * 1024
 MAX_STDERR_BYTES = 4096
@@ -51,6 +53,7 @@ def build_ffprobe_argv(binary: str, input_url: str, *, format_name: str = "mov")
     argv = [
         binary,
         "-v", "error",
+        *INPUT_LIMITS,
         "-protocol_whitelist", "http,tcp",
         "-rw_timeout", RW_TIMEOUT_US,
         "-probesize", PROBESIZE,
