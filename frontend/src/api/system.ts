@@ -1,5 +1,15 @@
 import http from './http'
 
+export interface DlnaVideoDependencies {
+  ready: boolean
+  error: string
+  libmp3lame: boolean
+  mov_demuxer: boolean
+  adts_muxer: boolean
+  mp3_muxer: boolean
+  wav_muxer: boolean
+}
+
 export interface SpeakerSetting {
   did: string
   name: string
@@ -50,14 +60,22 @@ export interface Settings {
   spotify_api_key: string
   /** Soloist 代理（支持 http / socks5 / socks5h）；读取时口令脱敏，原样回传由后端还原 */
   spotify_proxy: string
+  /** 视频投放时仅播放音频（旧版本后端可能不返回这些字段） */
+  dlna_video_audio_enabled?: boolean
+  dlna_video_advertise?: boolean
+  dlna_video_audio_mode?: 'mp3' | 'auto' | 'aac_adts' | 'mp3_copy' | 'wav_file'
+  dlna_video_language?: string
+  dlna_video_max_sessions?: number
+  dlna_video_lan_sources?: string[]
+  dlna_video_dependencies?: DlnaVideoDependencies
   speakers: Record<string, SpeakerSetting>
   need_use_play_music_api: string[]
   device_list?: { miotDID: string; hardware: string; name: string }[]
 }
 
-export async function fetchSettings(needDeviceList = false): Promise<Settings> {
+export async function fetchSettings(needDeviceList = false, refreshVideoDependencies = false): Promise<Settings> {
   const { data } = await http.get('/settings', {
-    params: { need_device_list: needDeviceList },
+    params: { need_device_list: needDeviceList, refresh_video_dependencies: refreshVideoDependencies },
   })
   return data
 }

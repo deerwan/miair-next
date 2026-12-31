@@ -1,6 +1,7 @@
 """SOAP 动作解析与分发"""
 
 import logging
+import math
 import xml.etree.ElementTree as ET
 
 from app.engine.const import (
@@ -12,9 +13,11 @@ from app.engine.const import (
     UPNP_ERROR_INVALID_ACTION,
     UPNP_ERROR_INVALID_ARGS,
     UPNP_ERROR_SEEK_MODE_NOT_SUPPORTED,
+    UPNP_ERROR_TRANSITION_NOT_AVAILABLE,
 )
 from app.engine.dlna.renderer import DLNARenderer
 from app.engine.dlna.templates import soap_fault, soap_response
+from app.engine.dlna.video_audio.models import VideoFault
 from app.engine.dlna.xmlsafe import safe_fromstring
 
 log = logging.getLogger("miair")
@@ -90,14 +93,18 @@ def _require_time(params: dict, key: str) -> str:
         raise InvalidArgs(
             f"参数 {key} 不是合法时间格式 (HH:MM:SS): {raw[:32]!r}"
         ) from None
-    if any(v < 0 for v in values):
-        raise InvalidArgs(f"参数 {key} 含负数值: {raw[:32]!r}")
+    if any(not math.isfinite(v) or v < 0 for v in values):
+        raise InvalidArgs(f"参数 {key} 含非法数值: {raw[:32]!r}")
     # 负号必须显式拦住: float("-00") 等于 -0.0, 不满足 v < 0, 会绕过上面的检查
     if "-" in raw or "+" in raw:
         raise InvalidArgs(f"参数 {key} 不得包含符号字符: {raw[:32]!r}")
     # 时/分必须是整数 (00:1.5:30 无意义)
     if any(not v.is_integer() for v in values[:-1]):
         raise InvalidArgs(f"参数 {key} 的时/分必须为整数: {raw[:32]!r}")
+    if len(values) == 3 and (values[1] >= 60 or values[2] >= 60):
+        raise InvalidArgs(f"参数 {key} 的分/秒超出范围: {raw[:32]!r}")
+    if len(values) == 2 and values[1] >= 60:
+        raise InvalidArgs(f"参数 {key} 的秒超出范围: {raw[:32]!r}")
     return raw
 
 
@@ -164,17 +171,26 @@ async def handle_soap_request(
     Returns:
         (response_xml, http_status_code)
     """
-    log.debug(f"[{renderer.friendly_name}] SOAP: {action} params={params}")
+    log.debug(f"[{renderer.friendly_name}] SOAP: {action} args={len(params)}")
 
     try:
+        instance = params.get("InstanceID")
+        if instance is not None and instance.strip() not in ("", "0"):
+            raise VideoFault("INVALID_INSTANCE_ID", stage="set")
         if service_urn == AVTRANSPORT_URN:
             return await _handle_avtransport(renderer, action, params)
         elif service_urn == RENDERING_CONTROL_URN:
             return await _handle_rendering_control(renderer, action, params)
         elif service_urn == CONNECTION_MANAGER_URN:
-            return _handle_connection_manager(action, params)
+            return _handle_connection_manager(action, params, renderer)
         else:
             return soap_fault(UPNP_ERROR_INVALID_ACTION, "Invalid Service"), 500
+    except VideoFault as fault:
+        log.warning(
+            f"[{renderer.friendly_name}] SOAP 视频音频错误 ({action}): "
+            f"{fault.reason} code={fault.upnp_code}"
+        )
+        return soap_fault(fault.upnp_code, fault.public_message), 500
     except InvalidArgs as e:
         log.warning(f"[{renderer.friendly_name}] SOAP 参数非法 ({action}): {e}")
         return soap_fault(UPNP_ERROR_INVALID_ARGS, str(e)), 500
@@ -193,7 +209,9 @@ async def _handle_avtransport(
     """处理 AVTransport 动作"""
 
     if action == "SetAVTransportURI":
-        uri = params.get("CurrentURI", "")
+        if "CurrentURI" not in params:
+            raise InvalidArgs("缺少 CurrentURI")
+        uri = params["CurrentURI"]
         metadata = params.get("CurrentURIMetaData", "")
         success = await renderer.set_av_transport_uri(uri, metadata)
         if success:
@@ -211,15 +229,21 @@ async def _handle_avtransport(
         return soap_fault(UPNP_ERROR_ACTION_FAILED, "Play failed"), 500
 
     elif action == "Pause":
-        await renderer.pause()
-        return soap_response(AVTRANSPORT_URN, action, {}), 200
+        success = await renderer.pause()
+        if success:
+            return soap_response(AVTRANSPORT_URN, action, {}), 200
+        return soap_fault(UPNP_ERROR_TRANSITION_NOT_AVAILABLE, "Transition not available"), 500
 
     elif action == "Stop":
-        await renderer.stop()
-        return soap_response(AVTRANSPORT_URN, action, {}), 200
+        success = await renderer.stop()
+        if success:
+            return soap_response(AVTRANSPORT_URN, action, {}), 200
+        return soap_fault(UPNP_ERROR_ACTION_FAILED, "Stop failed"), 500
 
     elif action == "Seek":
         unit = params.get("Unit", "REL_TIME")
+        if unit != "REL_TIME" and renderer.is_video_media():
+            return soap_fault(UPNP_ERROR_SEEK_MODE_NOT_SUPPORTED, "Seek mode not supported"), 500
         if unit not in SEEK_MODES:
             raise InvalidArgs(f"不支持的 SeekMode: {unit[:32]!r} (仅 {SEEK_MODES})")
         target = _require_time(params, "Target")
@@ -237,9 +261,13 @@ async def _handle_avtransport(
         return soap_response(AVTRANSPORT_URN, action, {}), 200
 
     elif action == "SetNextAVTransportURI":
-        uri = params.get("NextURI", "")
+        if "NextURI" not in params:
+            raise InvalidArgs("缺少 NextURI")
+        uri = params["NextURI"]
         metadata = params.get("NextURIMetaData", "")
-        await renderer.set_next_av_transport_uri(uri, metadata)
+        success = await renderer.set_next_av_transport_uri(uri, metadata)
+        if success is False:
+            return soap_fault(UPNP_ERROR_ACTION_FAILED, "Unsupported next media"), 500
         return soap_response(AVTRANSPORT_URN, action, {}), 200
 
     elif action == "GetCurrentTransportActions":
@@ -322,14 +350,25 @@ async def _handle_rendering_control(
         return soap_fault(UPNP_ERROR_INVALID_ACTION, f"Unknown action: {action}"), 500
 
 
-def _handle_connection_manager(action: str, params: dict) -> tuple[str, int]:
+def get_sink_protocols(renderer: DLNARenderer | None = None) -> str:
+    """按渲染器能力计算 Sink 协议列表; 仅追加 video/mp4。"""
+    sink = SUPPORTED_PROTOCOLS
+    service = getattr(renderer, "video_service", None) if renderer is not None else None
+    if service is not None and getattr(service, "advertise", False):
+        sink = sink + ",http-get:*:video/mp4:*"
+    return sink
+
+
+def _handle_connection_manager(
+    action: str, params: dict, renderer: DLNARenderer | None = None
+) -> tuple[str, int]:
     """处理 ConnectionManager 动作"""
 
     if action == "GetProtocolInfo":
         return soap_response(
             CONNECTION_MANAGER_URN,
             action,
-            {"Source": "", "Sink": SUPPORTED_PROTOCOLS},
+            {"Source": "", "Sink": get_sink_protocols(renderer)},
         ), 200
 
     elif action == "GetCurrentConnectionIDs":

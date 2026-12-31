@@ -100,9 +100,11 @@ class TestAudioStreamServerMp3:
         assert "/stream.mp3" not in wav.stream_url
 
     @pytest.mark.skipif(not _has_ffmpeg(), reason="本地无 ffmpeg")
-    def test_mp3_stream_transcodes_pcm(self, tmp_path):
+    @pytest.mark.parametrize("frames", [8820, 44100], ids=["short", "one_second"])
+    def test_mp3_stream_transcodes_pcm(self, frames):
         """端到端: PCM 边喂边拉 -> 经 ffmpeg 转码得到合法 MP3 字节"""
         import math
+        import subprocess
 
         import aiohttp
 
@@ -112,37 +114,45 @@ class TestAudioStreamServerMp3:
             server.start_streaming()
             # 1 秒 440Hz 正弦 PCM (s16le 44.1k 双声道)
             pcm = bytearray()
-            for i in range(44100):
+            for i in range(frames):
                 v = int(12000 * math.sin(2 * math.pi * 440 * i / 44100))
                 pcm += v.to_bytes(2, "little", signed=True) * 2
 
-            async with aiohttp.ClientSession() as session:
-                async with session.get(server.stream_url) as resp:
-                    assert resp.status == 200
-                    assert resp.headers["Content-Type"] == "audio/mpeg"
-                    received = bytearray()
+            received = bytearray()
+            try:
+                async with aiohttp.ClientSession() as session:
+                    async with session.get(server.stream_url) as resp:
+                        assert resp.status == 200
+                        assert resp.headers["Content-Type"] == "audio/mpeg"
+                        for i in range(0, len(pcm), 4096):
+                            server.write_pcm(bytes(pcm[i:i + 4096]))
+                            await asyncio.sleep(0.005)
 
-                    async def pull():
-                        while True:
-                            chunk = await resp.content.read(4096)
-                            if not chunk:
-                                break
-                            received.extend(chunk)
+                        # stop_streaming 会立即丢弃缓冲。等待客户端实际收到至少半段
+                        # 128 kbit/s 的音频，给实时编码器保留启动延迟。
+                        async def read_audio():
+                            while len(received) < frames * 16000 // 44100 // 2:
+                                chunk = await resp.content.read(4096)
+                                assert chunk, "MP3 流过早结束"
+                                received.extend(chunk)
 
-                    pull_task = asyncio.create_task(pull())
-                    for i in range(0, len(pcm), 4096):
-                        server.write_pcm(bytes(pcm[i:i + 4096]))
-                        await asyncio.sleep(0.005)
-                    # 置 None 结束 PCM -> ffmpeg stdin 关闭 -> 输出 EOF
-                    server.stop_streaming()
-                    await asyncio.wait_for(pull_task, timeout=10)
-            await server.stop()
+                        await asyncio.wait_for(read_audio(), timeout=5)
+                        server.stop_streaming()
+                        received.extend(await asyncio.wait_for(resp.read(), timeout=10))
+            finally:
+                await server.stop()
 
-            # MP3 帧头: ID3 标签或 0xFF Ex 同步字
             data = bytes(received)
             assert data[:3] == b"ID3" or (data[0] == 0xFF and (data[1] & 0xE0) == 0xE0), \
                 f"非 MP3 数据: {data[:8]!r}"
             assert len(data) > 1000
+            decoded = subprocess.run(
+                ["ffmpeg", "-v", "error", "-f", "mp3", "-i", "pipe:0",
+                 "-ac", "1", "-ar", "44100", "-f", "s16le", "pipe:1"],
+                input=data, capture_output=True, check=True, timeout=10,
+            )
+            assert len(decoded.stdout) >= frames
+            assert any(decoded.stdout)
 
         asyncio.run(run())
 

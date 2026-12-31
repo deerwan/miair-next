@@ -61,7 +61,14 @@ def _is_blocked_ip(ip_str: str) -> bool:
 
 
 class SafeResolver(AbstractResolver):
-    """在 aiohttp 实际解析连接地址时复核 IP，避免 DNS 校验与连接间重绑定。"""
+    """在 aiohttp 实际解析连接地址时复核 IP，避免 DNS 校验与连接间重绑定。
+
+    ``ip_policy`` 可注入更严格的目标策略 (例如视频路径只放行公网与管理
+    员登记的局域网源); 默认保持原有“仅拦截回环/链路本地等”的策略。
+    """
+
+    def __init__(self, ip_policy=None):
+        self._ip_policy = ip_policy or _is_blocked_ip
 
     async def _lookup(self, host: str, port: int, family: int):
         loop = asyncio.get_running_loop()
@@ -84,7 +91,7 @@ class SafeResolver(AbstractResolver):
         resolved = []
         for af, socktype, proto, _canon, sockaddr in infos:
             address = sockaddr[0]
-            if _is_blocked_ip(address):
+            if self._ip_policy(address):
                 raise UnsafeURLError(f"目标地址不允许访问: {address}")
             resolved.append(
                 {
@@ -102,11 +109,12 @@ class SafeResolver(AbstractResolver):
         return None
 
 
-def assert_host_safe(hostname: str) -> None:
+def assert_host_safe(hostname: str, ip_policy=None) -> None:
     """校验主机名解析出的全部 IP (阻塞 DNS 调用, 谨慎在事件循环直调)
 
     IP 字面量零开销直判; 域名则解析出所有地址, 任一命中黑名单即拒绝。
     """
+    blocked = ip_policy or _is_blocked_ip
     try:
         ipaddress.ip_address(hostname)
         targets = [hostname]
@@ -119,19 +127,25 @@ def assert_host_safe(hostname: str) -> None:
         if not targets:
             raise UnsafeURLError(f"主机解析失败: {hostname}")
     for target in targets:
-        if _is_blocked_ip(target):
+        if blocked(target):
             raise UnsafeURLError(f"目标地址不允许访问: {target}")
 
 
-async def validate_url_safe(url: str) -> None:
+async def validate_url_safe(url: str, ip_policy=None) -> None:
     """完整 SSRF 校验 (scheme + 目标 IP), DNS 解析在线程池执行避免阻塞事件循环"""
     validate_url_scheme(url)
     hostname = urlparse(url).hostname
-    await asyncio.to_thread(assert_host_safe, hostname)
+    await asyncio.to_thread(assert_host_safe, hostname, ip_policy)
 
 
 async def safe_request(
-    session: aiohttp.ClientSession, method: str, url: str, **kwargs
+    session: aiohttp.ClientSession,
+    method: str,
+    url: str,
+    *,
+    hop_validator=None,
+    ip_policy=None,
+    **kwargs,
 ) -> aiohttp.ClientResponse:
     """带 SSRF 防护的请求: 每一跳 (含重定向) 都做校验
 
@@ -139,12 +153,20 @@ async def safe_request(
 
         async with await safe_request(session, "GET", url, headers=h) as resp:
             ...
+
+    ``hop_validator`` 是可选的逐跳策略钩子 (可返回 awaitable), 在每跳
+    scheme/IP 校验前执行, 用于视频路径的源策略/白名单限制; 默认不改变
+    既有调用行为。``ip_policy`` 可选注入目标 IP 策略。
     """
     kwargs["allow_redirects"] = False
     current = url
     current_method = method
     for _ in range(_MAX_REDIRECTS + 1):
-        await validate_url_safe(current)
+        if hop_validator is not None:
+            checked = hop_validator(current)
+            if checked is not None and hasattr(checked, "__await__"):
+                await checked
+        await validate_url_safe(current, ip_policy)
         resp = await session.request(current_method, current, **kwargs)
         if resp.status in _REDIRECT_CODES:
             location = resp.headers.get("Location")

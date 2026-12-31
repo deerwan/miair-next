@@ -34,6 +34,58 @@
                 <n-alert v-if="dlnaPortHint" type="warning" :show-icon="true" style="margin: -12px 0 8px">
                   {{ dlnaPortHint }}
                 </n-alert>
+                <n-form-item label="视频投放时仅播放音频（实验性）">
+                  <div class="field-with-tip">
+                    <n-switch
+                      v-model:value="form.dlna_video_audio_enabled"
+                      :disabled="!videoAudioDeps.ready && !form.dlna_video_audio_enabled"
+                    />
+                    <n-text depth="3" class="field-tip">
+                      从视频中提取声音并在音箱播放。需要服务器能读取含音轨的媒体地址。混合音视频会消耗视频流量。保存后当前投放会因服务重启中断。
+                    </n-text>
+                    <n-text v-if="!videoAudioDeps.ready" type="warning" class="field-tip">
+                      未检测到可用的 FFmpeg 和 FFprobe。安装或修复依赖后可重新检测，无需重启。
+                    </n-text>
+                    <n-button size="small" text type="primary" :loading="checkingVideo" @click="checkVideoDependencies">
+                      重新检测 FFmpeg
+                    </n-button>
+                  </div>
+                </n-form-item>
+                <template v-if="form.dlna_video_audio_enabled">
+                  <n-form-item label="向投放端声明 MP4 支持">
+                    <div class="field-with-tip">
+                      <n-switch v-model:value="form.dlna_video_advertise" />
+                      <n-text depth="3" class="field-tip">投放视频时找不到音箱，可开启此项。音箱只播放声音。</n-text>
+                    </div>
+                  </n-form-item>
+                  <n-form-item label="音频输出格式">
+                    <div class="field-with-tip">
+                      <n-select v-model:value="form.dlna_video_audio_mode" :options="videoModeOptions" />
+                      <n-text depth="3" class="field-tip">
+                        直通不兼容时回退到 MP3。WAV 需要等待整段转换完成，文件上限为 64 MiB。
+                      </n-text>
+                    </div>
+                  </n-form-item>
+                  <n-form-item label="首选音轨语言">
+                    <n-input v-model:value="form.dlna_video_language" :maxlength="16" clearable
+                      placeholder="例如 zho 或 eng，留空自动选择" />
+                  </n-form-item>
+                  <n-form-item label="最大并发会话数">
+                    <n-input-number v-model:value="form.dlna_video_max_sessions"
+                      :min="1" :max="4" :precision="0" :show-button="true" />
+                  </n-form-item>
+                  <n-form-item label="允许的局域网视频源">
+                    <div class="field-with-tip">
+                      <n-input v-model:value="videoSources" type="textarea" :autosize="{ minRows: 2, maxRows: 6 }"
+                        placeholder="每行一个 IP 或主机名，可指定端口" />
+                      <n-text depth="3" class="field-tip">
+                        默认禁止局域网源。使用 NAS 或 Jellyfin 时，建议只填写可信 IP 和端口，
+                        例如 192.168.1.5:8096。主机名会重新解析，省略端口将放行该主机所有端口。
+                        最多 16 项，不要填写协议、路径或通配符。
+                      </n-text>
+                    </div>
+                  </n-form-item>
+                </template>
                 <n-form-item label="AirPlay">
                   <div class="airplay-settings">
                     <div class="airplay-toggle">
@@ -517,7 +569,7 @@ import {
   NDataTable, NEmpty, NTag, NRadioGroup, NRadioButton, useMessage, type DataTableColumns,
   type SelectOption,
 } from 'naive-ui'
-import { fetchSettings, fetchStatus, saveSettings, restartProcess, checkUpdate, testNotify, testSpotifyProxy, type SpotifyProxyTestResult, type UpdateInfo } from '@/api/system'
+import { fetchSettings, fetchStatus, saveSettings, restartProcess, checkUpdate, testNotify, testSpotifyProxy, type Settings, type SpotifyProxyTestResult, type UpdateInfo } from '@/api/system'
 import { fetchLoginLogs, type LoginLogItem } from '@/api/auth'
 import {
   fetchSpotifyStatus,
@@ -604,6 +656,11 @@ const form = reactive({
   follow_device_volume: false,
   spotify_volume_control: true,
   dlna_port: 8200,
+  dlna_video_audio_enabled: false,
+  dlna_video_advertise: false,
+  dlna_video_audio_mode: 'mp3' as NonNullable<Settings['dlna_video_audio_mode']>,
+  dlna_video_language: '',
+  dlna_video_max_sessions: 1 as number | null,
   airplay_mode: 'airplay1' as 'airplay1' | 'airplay2',
   airplay_stream_format: 'auto' as 'auto' | 'wav' | 'mp3',
   airplay2_target_did: '',
@@ -629,6 +686,34 @@ const form = reactive({
 
 // 目标音箱候选列表
 const speakerOptions = ref<SelectOption[]>([])
+
+// 视频投放音频提取依赖状态
+const videoAudioDeps = reactive({ ready: false, error: '' })
+const checkingVideo = ref(false)
+const videoSources = ref('')
+const videoModeOptions = [
+  { label: 'MP3 转码（推荐）', value: 'mp3' },
+  { label: '自动', value: 'auto' },
+  { label: '优先 AAC 直通（ADTS）', value: 'aac_adts' },
+  { label: '优先 MP3 直通', value: 'mp3_copy' },
+  { label: 'WAV 完整文件', value: 'wav_file' },
+]
+
+async function checkVideoDependencies() {
+  if (checkingVideo.value) return
+  checkingVideo.value = true
+  try {
+    const { dlna_video_dependencies: deps } = await fetchSettings(false, true)
+    videoAudioDeps.ready = deps?.ready ?? false
+    videoAudioDeps.error = deps?.error || ''
+    if (videoAudioDeps.ready) message.success('FFmpeg 和 FFprobe 已就绪')
+    else message.warning('未检测到所需的音视频处理能力，请检查依赖')
+  } catch {
+    message.error('重新检测失败，请稍后重试')
+  } finally {
+    checkingVideo.value = false
+  }
+}
 
 // 仅在 DLNA 使用默认端口 8200 时, 提示可能被 fnOS 自带 DLNA 占用
 const dlnaPortHint = computed(() => {
@@ -720,6 +805,14 @@ async function load() {
     form.default_volume = s.default_volume
     form.follow_device_volume = s.follow_device_volume
     form.dlna_port = s.dlna_port
+    form.dlna_video_audio_enabled = s.dlna_video_audio_enabled ?? false
+    form.dlna_video_advertise = s.dlna_video_advertise ?? false
+    form.dlna_video_audio_mode = s.dlna_video_audio_mode ?? 'mp3'
+    form.dlna_video_language = s.dlna_video_language ?? ''
+    form.dlna_video_max_sessions = s.dlna_video_max_sessions ?? 1
+    videoSources.value = (s.dlna_video_lan_sources ?? []).join('\n')
+    videoAudioDeps.ready = s.dlna_video_dependencies?.ready ?? false
+    videoAudioDeps.error = s.dlna_video_dependencies?.error || ''
     form.airplay_mode = s.airplay_mode || 'airplay1'
     form.airplay_stream_format = s.airplay_stream_format || 'auto'
     form.airplay2_target_did = s.airplay2_target_did || ''
@@ -778,9 +871,22 @@ async function load() {
 
 async function save() {
   if (loading.value || loadFailed.value || saving.value || applyingLatency.value || !validateLatency()) return
+  const sessions = form.dlna_video_max_sessions
+  if (sessions === null || !Number.isInteger(sessions) || sessions < 1 || sessions > 4) {
+    message.error('最大并发会话数应为 1 到 4 的整数')
+    return
+  }
+  const sources = [...new Set(videoSources.value.split(/\r?\n/).map(v => v.trim().toLowerCase()).filter(Boolean))]
+  if (sources.length > 16 || sources.some(v => v.length > 255 || /[*?@/\\\s]/.test(v))) {
+    message.error('请检查局域网视频源，每行填写一个主机和可选端口，最多 16 项')
+    return
+  }
   saving.value = true
   try {
-    const payload = { ...form, airplay2_output_latency_ms: form.airplay2_output_latency_ms! }
+    const payload = {
+      ...form, airplay2_output_latency_ms: form.airplay2_output_latency_ms!,
+      dlna_video_max_sessions: sessions, dlna_video_lan_sources: sources,
+    }
     // 选择首项"内置默认封面"等同于留空, 提交空串避免误存为具体 audioID
     if (payload.default_audio_id === '448161862632079419') {
       payload.default_audio_id = ''
@@ -792,9 +898,15 @@ async function save() {
       mode: payload.airplay_mode, target: payload.airplay2_target_did,
       port: payload.airplay2_port, latency: payload.airplay2_output_latency_ms,
     })
-    message.success(tab.value === 'service' ? '已保存，服务正在热重启。' : '已保存, 服务正在热重启')
+    message.success(tab.value === 'service'
+      ? (payload.dlna_video_audio_enabled
+        ? '已保存，服务正在热重启；当前投放会因服务重启中断。'
+        : '已保存，服务正在热重启。')
+      : '已保存, 服务正在热重启')
   } catch (e: any) {
-    message.error(e.response?.data?.detail || (tab.value === 'service' ? '保存设置失败。' : '保存失败'))
+    const detail = e.response?.data?.detail
+    const reason = Array.isArray(detail) ? detail[0]?.msg : detail
+    message.error(typeof reason === 'string' ? reason : '保存设置失败，请检查输入后重试')
   } finally {
     saving.value = false
   }

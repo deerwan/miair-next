@@ -56,10 +56,14 @@ async def validate_callback_url(url: str) -> str | None:
 class Subscription:
     """一个事件订阅"""
 
-    def __init__(self, sid: str, callback_url: str, timeout: int = 1800):
+    def __init__(
+        self, sid: str, callback_url: str, timeout: int = 1800,
+        service: str = "AVTransport",
+    ):
         self.sid = sid
         self.callback_url = callback_url
         self.timeout = clamp_timeout(timeout)
+        self.service = service
         self.created_at = time.time()
         self.seq: int = 0
 
@@ -100,7 +104,9 @@ class EventManager:
             await self._session.close()
             self._session = None
 
-    async def subscribe(self, callback_url: str, timeout: int = 1800) -> str | None:
+    async def subscribe(
+        self, callback_url: str, timeout: int = 1800, service: str = "AVTransport"
+    ) -> str | None:
         """创建新订阅; CALLBACK 非法或订阅表满时返回 None (调用方回 400)"""
         url = await validate_callback_url(callback_url)
         if url is None:
@@ -112,7 +118,7 @@ class EventManager:
             log.warning(f"订阅数已达上限 {MAX_SUBSCRIPTIONS}, 拒绝新订阅")
             return None
         sid = f"uuid:{uuid.uuid4()}"
-        self._subscriptions[sid] = Subscription(sid, url, timeout)
+        self._subscriptions[sid] = Subscription(sid, url, timeout, service=service)
         log.info(f"新订阅: SID={sid} callback={url} timeout={timeout}s")
         return sid
 
@@ -143,10 +149,10 @@ class EventManager:
         """检查是否有未过期的订阅者"""
         return any(not sub.expired for sub in self._subscriptions.values())
 
-    async def notify_all(self, event_xml: str):
-        """向所有活跃订阅者发送事件通知 (fire-and-forget，不等待慢订阅者)"""
-        for sid, sub in self._subscriptions.items():
-            if sub.expired:
+    async def notify_all(self, event_xml: str, service: str = "AVTransport"):
+        """向指定服务的活跃订阅者发送事件通知 (fire-and-forget，不等待慢订阅者)"""
+        for sid, sub in list(self._subscriptions.items()):
+            if sub.expired or sub.service != service:
                 continue
             # fire-and-forget: 创建任务但不等待，避免慢订阅者阻塞事件通知
             task = asyncio.create_task(self._send_notify(sub, event_xml))
@@ -205,15 +211,55 @@ class EventManager:
             await self._session.close()
 
 
-def build_last_change_event(transport_state: str = "", volume: int = -1) -> str:
-    """构建 LastChange 事件 XML (参照 MaCast: 内部 Event XML 整体转义)"""
+def _format_clock(seconds: float) -> str:
+    total = max(0, int(seconds))
+    return f"{total // 3600:02d}:{(total % 3600) // 60:02d}:{total % 60:02d}"
+
+
+def _attr(value) -> str:
+    """转义 XML 属性值 (双引号也需转义, 内层文本会被控制点二次解析)。"""
+    return escape(str(value), {'"': "&quot;"})
+
+
+def _last_change_wrapper(event_xml: str) -> str:
+    escaped_event = escape(event_xml)
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">\n'
+        "  <e:property>\n"
+        f"    <LastChange>{escaped_event}</LastChange>\n"
+        "  </e:property>\n"
+        "</e:propertyset>"
+    )
+
+
+def build_last_change_event(
+    transport_state: str = "",
+    volume: int = -1,
+    transport_status: str = "",
+    duration_s: float | None = None,
+    actions: str = "",
+) -> str:
+    """构建 AVTransport LastChange 事件 XML (内部 Event XML 整体转义)"""
     event_parts = []
     if transport_state:
         event_parts.append(
-            f'<TransportState val="{transport_state}"/>'
+            f'<TransportState val="{_attr(transport_state)}"/>'
+        )
+    if transport_status:
+        event_parts.append(
+            f'<TransportStatus val="{_attr(transport_status)}"/>'
+        )
+    if duration_s is not None and duration_s > 0:
+        event_parts.append(
+            f'<CurrentTrackDuration val="{_format_clock(duration_s)}"/>'
+        )
+    if actions:
+        event_parts.append(
+            f'<CurrentTransportActions val="{_attr(actions)}"/>'
         )
     if volume >= 0:
-        event_parts.append(f'<Volume channel="Master" val="{volume}"/>')
+        event_parts.append(f'<Volume channel="Master" val="{int(volume)}"/>')
 
     inner = "".join(event_parts)
     event_xml = (
@@ -221,13 +267,33 @@ def build_last_change_event(transport_state: str = "", volume: int = -1) -> str:
         f'<InstanceID val="0">{inner}</InstanceID>'
         '</Event>'
     )
-    escaped_event = escape(event_xml)
+    return _last_change_wrapper(event_xml)
 
+
+def build_rendering_control_event(volume: int) -> str:
+    """构建 RenderingControl LastChange 事件 XML"""
+    event_xml = (
+        '<Event xmlns="urn:schemas-upnp-org:metadata-1-0/RCS/">'
+        '<InstanceID val="0">'
+        f'<Volume channel="Master" val="{max(0, min(100, int(volume)))}"/>'
+        '</InstanceID></Event>'
+    )
+    return _last_change_wrapper(event_xml)
+
+
+def build_connection_manager_event(sink_protocols: str, source_protocols: str = "") -> str:
+    """构建 ConnectionManager 初始/变更事件 XML"""
     return (
         '<?xml version="1.0" encoding="utf-8"?>\n'
         '<e:propertyset xmlns:e="urn:schemas-upnp-org:event-1-0">\n'
         "  <e:property>\n"
-        f"    <LastChange>{escaped_event}</LastChange>\n"
+        f"    <SourceProtocolInfo>{escape(source_protocols)}</SourceProtocolInfo>\n"
+        "  </e:property>\n"
+        "  <e:property>\n"
+        f"    <SinkProtocolInfo>{escape(sink_protocols)}</SinkProtocolInfo>\n"
+        "  </e:property>\n"
+        "  <e:property>\n"
+        "    <CurrentConnectionIDs>0</CurrentConnectionIDs>\n"
         "  </e:property>\n"
         "</e:propertyset>"
     )
