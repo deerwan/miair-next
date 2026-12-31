@@ -7,12 +7,51 @@
 - server._get_ipv4 与 mdns 广播 IP 来源一致（Apple-Response 校验的前提）
 """
 
+from types import SimpleNamespace
+
 from app.engine.airplay.mdns import AirPlayMDNS, _is_ip_address
 from app.engine.airplay.server import AirPlayServer
+from app.engine.config import ipv6_enabled
 
 # ---------------------------------------------------------------------------
 # 模块级辅助函数
 # ---------------------------------------------------------------------------
+
+def test_ipv6_enabled_parses_env(monkeypatch):
+    monkeypatch.delenv("MIAIR_ENABLE_IPV6", raising=False)
+    assert ipv6_enabled() is True
+    for value in ("", "1", "true", "yes", "on"):
+        monkeypatch.setenv("MIAIR_ENABLE_IPV6", value)
+        assert ipv6_enabled() is True
+    for value in ("0", "off", "false", "no", "OFF"):
+        monkeypatch.setenv("MIAIR_ENABLE_IPV6", value)
+        assert ipv6_enabled() is False
+
+
+def test_shared_zeroconf_respects_ipv6_toggle(monkeypatch):
+    from app.engine.airplay import speaker_airplay as module
+
+    created = []
+
+    class FakeZeroconf:
+        def __init__(self, **kwargs):
+            created.append(kwargs)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(module, "Zeroconf", FakeZeroconf)
+
+    monkeypatch.setenv("MIAIR_ENABLE_IPV6", "off")
+    manager = module.AirPlayManager("127.0.0.1", config=SimpleNamespace())
+    manager._ensure_shared_zeroconf()
+    assert created[-1]["ip_version"] == module.IPVersion.V4Only
+
+    monkeypatch.setenv("MIAIR_ENABLE_IPV6", "on")
+    manager2 = module.AirPlayManager("127.0.0.1", config=SimpleNamespace())
+    manager2._ensure_shared_zeroconf()
+    assert created[-1]["ip_version"] == module.IPVersion.All
+
 
 def test_is_ip_address():
     assert _is_ip_address("192.168.1.10") is True

@@ -2,7 +2,7 @@
     ".url": {
         "miair-next.Application":
         {
-            "title": "MiAir Next",
+            "title": "MiAirNext",
             "desc": "DLNA & AirPlay Receiver",
             "icon": "images/icon_{0}.png",
             "type": "url",

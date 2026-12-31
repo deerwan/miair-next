@@ -24,6 +24,7 @@ from collections.abc import Callable
 from app.engine.airplay.shairport_metadata import ShairportMetadata
 from app.engine.airplay.timed_audio import TimedPCM, read_record
 from app.engine.audio_stream import AudioStreamServer
+from app.engine.config import ipv6_enabled
 
 log = logging.getLogger("miair")
 
@@ -274,7 +275,11 @@ diagnostics =
                 stderr=subprocess.PIPE,
                 bufsize=0,
                 start_new_session=True,
-                env={**os.environ, "MIAIR_TIMED_STDOUT": "1" if self._timed_stdout else "0"},
+                env={
+                    **os.environ,
+                    "MIAIR_TIMED_STDOUT": "1" if self._timed_stdout else "0",
+                    "MIAIR_ENABLE_IPV6": "1" if ipv6_enabled() else "0",
+                },
             )
             self._stderr_thread = self._start_stderr_reader(
                 self._shairport_process, "shairport-sync", self._shairport_messages,
@@ -318,6 +323,7 @@ diagnostics =
             stderr=subprocess.PIPE,
             bufsize=0,
             start_new_session=True,
+            env={**os.environ, "MIAIR_ENABLE_IPV6": "1" if ipv6_enabled() else "0"},
         )
         self._nqptp_stderr_thread = self._start_stderr_reader(
             self._nqptp_process, "nqptp", self._nqptp_messages

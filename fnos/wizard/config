@@ -1,0 +1,30 @@
+[
+    {
+        "stepTitle": "MiAirNext 网络设置",
+        "items": [
+            {
+                "type": "radio",
+                "field": "wizard_ipv6",
+                "label": "IPv6 监听与发现",
+                "initValue": "off",
+                "helpText": "修改后需要应用容器重启生效。默认仅使用 IPv4（推荐）；开启后将允许 mDNS、AirPlay、PTP 等服务监听所有 IPv6 地址，若 NAS 有公网 IPv6 且路由器或防火墙未限制入站访问，相关服务可能被外部直接访问，请确认风险后再开启。",
+                "options": [
+                    {
+                        "label": "仅 IPv4（默认，推荐）",
+                        "value": "off"
+                    },
+                    {
+                        "label": "允许 IPv6（需自行确保防火墙限制）",
+                        "value": "on"
+                    }
+                ],
+                "rules": [
+                    {
+                        "required": true,
+                        "message": "请选择是否允许 IPv6"
+                    }
+                ]
+            }
+        ]
+    }
+]

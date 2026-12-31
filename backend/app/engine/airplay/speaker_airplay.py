@@ -14,7 +14,7 @@ from zeroconf import Zeroconf, IPVersion
 from app.engine.airplay.server import AirPlayServer
 from app.engine.airplay.shairport_server import ShairportSyncServer
 from app.engine.audio_stream import with_cache_buster
-from app.engine.config import resolve_airplay_stream_format
+from app.engine.config import ipv6_enabled, resolve_airplay_stream_format
 from app.engine.speaker import SpeakerController
 
 log = logging.getLogger("miair")
@@ -638,7 +638,9 @@ class AirPlayManager:
     def _ensure_shared_zeroconf(self) -> Zeroconf:
         """Get or create the shared AirPlay 1 discovery instance."""
         if not self._shared_zeroconf:
-            self._shared_zeroconf = Zeroconf(ip_version=IPVersion.All)
+            self._shared_zeroconf = Zeroconf(
+                ip_version=IPVersion.All if ipv6_enabled() else IPVersion.V4Only
+            )
             log.info("创建共享 Zeroconf 实例用于所有音箱")
         return self._shared_zeroconf
 

@@ -1,6 +1,6 @@
 appname         = miair-next
-version         = 1.1.0
-display_name    = MiAir Next
+version         = 1.1.1
+display_name    = MiAirNext
 platform        = all
 maintainer      = deerwan
 maintainer_url  = https://lllh.de/
@@ -13,4 +13,4 @@ checkport       = true
 ctl_stop        = true
 desc            = 让小米小爱音箱支持 DLNA、AirPlay、Spotify Connect。<br>【注意】使用 host 网络模式，占用宿主机 8300 端口，安装前请确保该端口未被占用。
 source          = thirdparty
-changelog       = 版本号统一升级至 1.1.0 以对齐商店历史版本；运行日志统一脱敏，下载日志可直接用于问题反馈；按飞牛开发者中心最新规范更新应用包配置与图标资源。
+changelog       = 【v1.1.1】修复 IPv6 监听问题：默认仅使用 IPv4 并关闭 IPv6 mDNS/服务发现监听（avahi、AirPlay、PTP），应用设置中可选择是否允许 IPv6（默认关闭并提示风险）；应用显示名称调整为 MiAirNext；其余功能与 v1.1.0 一致。

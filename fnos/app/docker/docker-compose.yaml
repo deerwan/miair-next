@@ -6,6 +6,7 @@ services:
     environment:
       - TZ=Asia/Shanghai
       - MIAIR_WEB_PORT=8300
+      - MIAIR_ENABLE_IPV6=${wizard_ipv6:-off}
     volumes:
       - ${TRIM_PKGVAR:?}/data:/app/data
     restart: unless-stopped

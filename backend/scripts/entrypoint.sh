@@ -1,6 +1,8 @@
 #!/bin/sh
 set -eu
 
+AVAHI_CONF=""
+
 # Discovery is optional: startup failure must leave the regular receiver usable.
 start_discovery() {
     mkdir -p /run/dbus /run/avahi-daemon || return 1
@@ -11,9 +13,25 @@ start_discovery() {
         dbus-uuidgen --ensure || return 1
         dbus-daemon --system --fork --nopidfile || return 1
     fi
+
+    # MIAIR_ENABLE_IPV6 未设置时保持启用 IPv6；0/false/no/off 时仅监听 IPv4，
+    # 避免 host 网络下 avahi-daemon 在公网 IPv6 地址上暴露 mDNS。
+    use_ipv6=yes
+    case "${MIAIR_ENABLE_IPV6:-}" in
+        0|false|FALSE|False|no|NO|No|off|OFF|Off) use_ipv6=no ;;
+    esac
+    if [ "$use_ipv6" = "no" ]; then
+        AVAHI_CONF="${MIAIR_AVAHI_CONF:-/tmp/miair-avahi.conf}"
+        printf '%s\n' '[server]' 'use-ipv4=yes' 'use-ipv6=no' >"$AVAHI_CONF" || return 1
+    fi
+
     if ! avahi-daemon --check; then
         rm -f /run/avahi-daemon/pid || return 1
-        avahi-daemon --daemonize --no-chroot || return 1
+        if [ -n "$AVAHI_CONF" ]; then
+            avahi-daemon --daemonize --no-chroot -f "$AVAHI_CONF" || return 1
+        else
+            avahi-daemon --daemonize --no-chroot || return 1
+        fi
     fi
 }
 
