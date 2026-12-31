@@ -35,8 +35,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
+COPY backend/native/nqptp/ /miair-native-nqptp/
 RUN git clone --depth 1 --branch "${NQPTP_VERSION}" https://github.com/mikebrady/nqptp.git \
     && cd nqptp \
+    && git apply --check /miair-native-nqptp/ipv4-only.patch \
+    && git apply /miair-native-nqptp/ipv4-only.patch \
     && autoreconf -fi \
     && ./configure --prefix=/usr/local \
     && make -j"$(nproc)" \
@@ -47,6 +50,8 @@ RUN git clone --depth 1 --branch "${SHAIRPORT_SYNC_VERSION}" https://github.com/
     && cd shairport-sync \
     && git apply --check /miair-native/stdout-timing.patch \
     && git apply /miair-native/stdout-timing.patch \
+    && git apply --check /miair-native/ipv4-only.patch \
+    && git apply /miair-native/ipv4-only.patch \
     && cp /miair-native/miair_stdout.h . \
     && autoreconf -fi \
     && ./configure --prefix=/usr/local \

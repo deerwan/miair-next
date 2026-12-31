@@ -12,6 +12,8 @@ import time
 from zeroconf import ServiceInfo, Zeroconf, IPVersion
 from zeroconf._exceptions import ServiceNameAlreadyRegistered, NonUniqueNameException
 
+from app.engine.config import ipv6_enabled
+
 log = logging.getLogger("miair")
 
 
@@ -71,7 +73,9 @@ class AirPlayMDNS:
                 self.zeroconf = self.shared_zeroconf
                 log.info("使用共享 Zeroconf 实例")
             else:
-                self.zeroconf = Zeroconf(ip_version=IPVersion.All)
+                self.zeroconf = Zeroconf(
+                    ip_version=IPVersion.All if ipv6_enabled() else IPVersion.V4Only
+                )
                 log.info("创建新的 Zeroconf 实例")
 
             # 生成合法 mDNS server 主机名（不得为 IP）

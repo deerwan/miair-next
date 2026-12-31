@@ -26,6 +26,18 @@ _SENSITIVE_FIELDS = (
 )
 
 
+def ipv6_enabled() -> bool:
+    """是否允许 IPv6 监听与 mDNS 发现。
+
+    MIAIR_ENABLE_IPV6 未设置时保持原有行为（启用 IPv6）；设置为
+    0 / false / no / off 时仅使用 IPv4（fnOS 应用包默认关闭）。
+    """
+    raw = os.getenv("MIAIR_ENABLE_IPV6")
+    if raw is None or not raw.strip():
+        return True
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
 def resolve_airplay_stream_format(config, hardware: str) -> str:
     """决策 AirPlay HTTP 音频流格式 (wav / mp3)
 

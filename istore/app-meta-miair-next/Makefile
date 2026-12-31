@@ -2,7 +2,7 @@
 
 include $(TOPDIR)/rules.mk
 
-PKG_VERSION:=1.1.0
+PKG_VERSION:=1.1.1
 PKG_RELEASE:=20261116
 META_TITLE:=MiAir Next
 META_TITLE.en:=MiAir Next

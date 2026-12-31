@@ -118,6 +118,7 @@ DLNA 媒体缓冲的大文件会滚动写入 `conf` 所在的数据目录，普�
 | `MIAIR_DATA` | `/app/data` | 数据目录 |
 | `MIAIR_WEB_HOST` | `0.0.0.0` | Web 监听地址 |
 | `MIAIR_WEB_PORT` | `8300` | Web 管理后台端口(host 网络直连,无需 `-p` 映射) |
+| `MIAIR_ENABLE_IPV6` | 未设置(启用) | 是否允许 IPv6 监听与 mDNS 发现；设置为 `0` / `off` / `false` / `no` 时仅使用 IPv4（关闭 avahi / AirPlay mDNS / shairport-sync / nqptp 的 IPv6 监听）。fnOS 应用包默认关闭，可在安装向导/应用设置中开启并需自行确保防火墙限制 |
 | `MIAIR_HOSTNAME` | 自动探测 | 强制指定本机局域网 IP。优先级最高,覆盖持久化配置中的值;用于多网卡/软路由环境下自动探测到错误 IP 时手动纠正。持久化的自动探测 IP 会在每次启动时重新检测,以适应网卡或网络变化 |
 | `MIAIR_GITHUB_REPO` | `deerwan/miair-next` | 检查更新用的 GitHub 仓库(Releases API) |
 | `MIAIR_TOKEN_EXPIRE_HOURS` | `24` | 面板 JWT 有效期(小时) |

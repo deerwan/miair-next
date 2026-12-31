@@ -1,0 +1,32 @@
+diff --git a/nqptp-utilities.c b/nqptp-utilities.c
+index 39cb53b..15cc66a 100644
+--- a/nqptp-utilities.c
++++ b/nqptp-utilities.c
+@@ -55,7 +55,10 @@ void open_sockets_at_port(const char *node, uint16_t port,
+   int sockets_opened = 0;
+ 
+   memset(&hints, 0, sizeof(hints));
+-  hints.ai_family = AF_UNSPEC;
++  hints.ai_family = (getenv("MIAIR_ENABLE_IPV6") != NULL &&
++                     strcmp(getenv("MIAIR_ENABLE_IPV6"), "0") == 0)
++                        ? AF_INET
++                        : AF_UNSPEC;
+   hints.ai_socktype = SOCK_DGRAM;
+   hints.ai_flags = AI_PASSIVE;
+ 
+diff --git a/nqptp.c b/nqptp.c
+index 34a72da..1065938 100644
+--- a/nqptp.c
++++ b/nqptp.c
+@@ -498,7 +498,10 @@ void send_awakening_announcement_sequence(const uint64_t clock_id, const char *c
+     const char *portname = "320";
+     struct addrinfo hints;
+     memset(&hints, 0, sizeof(hints));
+-    hints.ai_family = AF_UNSPEC;
++    hints.ai_family = (getenv("MIAIR_ENABLE_IPV6") != NULL &&
++                     strcmp(getenv("MIAIR_ENABLE_IPV6"), "0") == 0)
++                        ? AF_INET
++                        : AF_UNSPEC;
+     hints.ai_socktype = SOCK_DGRAM;
+     hints.ai_protocol = 0;
+     hints.ai_flags = AI_ADDRCONFIG;

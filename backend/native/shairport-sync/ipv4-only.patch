@@ -1,0 +1,32 @@
+diff --git a/ptp-utilities.c b/ptp-utilities.c
+index 35dce40..7c4757c 100644
+--- a/ptp-utilities.c
++++ b/ptp-utilities.c
+@@ -229,7 +229,10 @@ void ptp_send_control_message_string(const char *msg) {
+     struct addrinfo hints, *info;
+ 
+     memset(&hints, 0, sizeof(hints));
+-    hints.ai_family = AF_UNSPEC;
++    hints.ai_family = (getenv("MIAIR_ENABLE_IPV6") != NULL &&
++                     strcmp(getenv("MIAIR_ENABLE_IPV6"), "0") == 0)
++                        ? AF_INET
++                        : AF_UNSPEC;
+     hints.ai_socktype = SOCK_DGRAM;
+     hints.ai_flags = AI_PASSIVE;
+ 
+diff --git a/rtsp.c b/rtsp.c
+index 303d3b4..b7973a3 100644
+--- a/rtsp.c
++++ b/rtsp.c
+@@ -4386,7 +4386,10 @@ void *rtsp_listen_loop(__attribute((unused)) void *arg) {
+   principal_conn = NULL; // the data structure representing the connection that has the player.
+ 
+   memset(&hints, 0, sizeof(hints));
+-  hints.ai_family = AF_UNSPEC;
++  hints.ai_family = (getenv("MIAIR_ENABLE_IPV6") != NULL &&
++                     strcmp(getenv("MIAIR_ENABLE_IPV6"), "0") == 0)
++                        ? AF_INET
++                        : AF_UNSPEC;
+   hints.ai_socktype = SOCK_STREAM;
+   hints.ai_flags = AI_PASSIVE;
+ 

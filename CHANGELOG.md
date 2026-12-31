@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.1.1 — 2026-12-31
+
+### 修复
+
+- 修复 fnOS 审核反馈的 IPv6 监听问题：新增 `MIAIR_ENABLE_IPV6` 环境变量（未设置时保持原有 IPv6 行为；设置为 `0` / `off` / `false` / `no` 时仅使用 IPv4）。fnOS 应用包默认关闭 IPv6，并在安装向导/应用设置中提供默认关闭的「IPv6 监听与发现」开关与风险提示。
+- `MIAIR_ENABLE_IPV6` 关闭时：avahi-daemon 使用 `use-ipv6=no` 配置启动（关闭 `[::]:5353` 与 IPv6 单播 UDP 端口）；AirPlay mDNS Zeroconf 使用 `IPVersion.V4Only`；shairport-sync / nqptp 构建补丁将监听与本地控制连接限制为 IPv4。
+- fnOS 应用显示名称与桌面入口标题调整为 `MiAirNext`（去除空格）。
+
 ## v1.1.0 — 2026-12-29
 
 ### 变更

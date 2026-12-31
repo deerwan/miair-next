@@ -41,3 +41,44 @@ def test_discovery_preserves_standard_privilege_drop(tmp_path, failed_command, u
     expected = "run-as:miair\nbackend:run.py" if uid == "0" else "backend:run.py"
     assert result.stdout.strip() == expected
     assert ("AirPlay 2 discovery unavailable" in result.stderr) is bool(failed_command)
+
+
+def test_disabled_ipv6_writes_ipv4_only_avahi_config(tmp_path):
+    project = Path(__file__).resolve().parents[2]
+    args_log = tmp_path / "avahi.args"
+    conf_path = tmp_path / "avahi.conf"
+    scripts = {
+        "mkdir": "exit 0",
+        "rm": "exit 0",
+        "dbus-send": "exit 0",
+        "dbus-uuidgen": "exit 0",
+        "dbus-daemon": "exit 0",
+        "avahi-daemon": (
+            'if [ "$1" = "--check" ]; then exit 1; fi; '
+            f'printf "%s\\n" "$*" > "{args_log}"; exit 0'
+        ),
+        "id": 'printf "%s\\n" "1001"',
+        "entrypoint.sh": f'exec /bin/sh {shlex.quote(str(project / "entrypoint.sh"))} "$@"',
+        "python": 'printf "%s\\n" "backend:$*"',
+    }
+    for name, body in scripts.items():
+        command = tmp_path / name
+        command.write_text(f"#!/bin/sh\n{body}\n")
+        command.chmod(0o755)
+    entrypoint = Path(__file__).resolve().parents[1] / "scripts/entrypoint.sh"
+    result = subprocess.run(
+        ["/bin/sh", str(entrypoint), "python", "run.py"],
+        env={
+            **os.environ,
+            "PATH": str(tmp_path),
+            "MIAIR_ENABLE_IPV6": "off",
+            "MIAIR_AVAHI_CONF": str(conf_path),
+        },
+        capture_output=True, text=True, timeout=5,
+    )
+    assert result.returncode == 0
+    assert result.stdout.strip() == "backend:run.py"
+    assert conf_path.read_text().splitlines() == [
+        "[server]", "use-ipv4=yes", "use-ipv6=no",
+    ]
+    assert f"-f {conf_path}" in args_log.read_text()

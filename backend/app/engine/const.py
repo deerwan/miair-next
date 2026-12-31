@@ -1,6 +1,6 @@
 """MiAir 常量定义"""
 
-VERSION = "1.1.0"
+VERSION = "1.1.1"
 
 
 # SSDP 相关
